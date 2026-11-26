@@ -110,6 +110,10 @@ class UniversalIndex {
     uint64_t placements() const { return _placements; }   /* covered intervals, flankless ones included */
     int64_t columns() const { return _columns; }          /* the backbone's bases plus the covered intervals' */
 
+    /* wall time of the build's two steps: the flank lifts, then the gather and sort */
+    double liftSeconds() const { return _liftSeconds; }
+    double sortSeconds() const { return _sortSeconds; }
+
   private:
     std::vector<const Genome *> _genomes;
     std::map<const Genome *, int> _rank;
@@ -121,6 +125,7 @@ class UniversalIndex {
     std::vector<Moments> _topBases, _allBases;
     uint64_t _placements = 0;
     int64_t _columns = 0;
+    double _liftSeconds = 0, _sortSeconds = 0;
 };
 
 /* A top-level range: bases [start, end) of sequence seq of the genome ranked g. */
@@ -150,9 +155,10 @@ class UniversalPlanner {
      * cut into chunks of `chunk` columns from its own first column. */
     UniversalPlanner(const UniversalIndex &index, const std::vector<TopRange> &backbone, bool whole, int64_t chunk);
 
-    /* Walk the whole axis once, keeping a snapshot at every chunk.  Throws
-     * std::runtime_error if the totals do not add up (whole). */
-    void run();
+    /* Walk the whole axis once, keeping a snapshot at every chunk: each range on its own,
+     * on `threads` threads (the same chunks for any number).  Throws std::runtime_error
+     * if the totals do not add up (whole). */
+    void run(int threads = 1);
 
     struct Chunk {
         size_t range;     /* index into ranges() */

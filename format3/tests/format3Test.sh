@@ -548,6 +548,9 @@ for ext in maf maf.gz taf taf.gz; do
 done
 check "--threads 3: the same bytes as 1 thread (.maf, .maf.gz, .taf, .taf.gz, --universalBed)" \
     sh -c "for e in maf maf.gz taf taf.gz; do cmp -s '$TMP/u1.'\$e '$TMP/u3.'\$e && cmp -s '$TMP/u1.'\$e.bed '$TMP/u3.'\$e.bed && [ -s '$TMP/u1.'\$e ] || exit 1; done"
+HAL3_SORT_BUCKET_MIN=1 "$BIN/hal" maf "$A" "$TMP/ub.maf" --universal --leafInsertions --chunk 500 --threads 3 --universalBed "$TMP/ub.maf.bed" 2>/dev/null
+check "--threads 3, every genome's placements sorted in buckets (HAL3_SORT_BUCKET_MIN=1): the same bytes as 1 thread" \
+    sh -c "cmp -s '$TMP/u1.maf' '$TMP/ub.maf' && cmp -s '$TMP/u1.maf.bed' '$TMP/ub.maf.bed'"
 "$BIN/hal" maf "$A" "$TMP/u97.maf" --universal --leafInsertions --chunk 97 --universalBed "$TMP/u97.bed" 2>/dev/null
 check "--chunk 97: the same columns, in the same order (the axis), as --chunk 500" \
     bash -c "cmp -s '$TMP/u97.bed' '$TMP/u1.maf.bed' && cmp -s <(python3 '$TMP/unicheck.py' cols '$TMP/u97.maf') <(python3 '$TMP/unicheck.py' cols '$TMP/u1.maf')"

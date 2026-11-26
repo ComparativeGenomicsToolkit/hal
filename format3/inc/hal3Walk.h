@@ -37,6 +37,7 @@
 #include "hal3Liftover.h"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <exception>
 #include <functional>
@@ -227,6 +228,46 @@ template <class R>
 void orderedParallel(size_t n, int threads, const std::function<R(size_t)> &produce,
                      const std::function<void(size_t, R &)> &consume) {
     orderedParallel<R>(n, threads, std::function<R(size_t, int)>([&](size_t k, int) { return produce(k); }), consume);
+}
+
+/* task(k, w) for k = 0 .. n-1 on `threads` threads, each k once, a thread taking the next
+ * k as soon as it is free (no order, and no bound on how far ahead: for tasks of uneven
+ * size, largest first).  w as for orderedParallel.  The first exception stops the rest
+ * and is rethrown once every thread has finished.  With one thread, in order on the
+ * calling thread. */
+inline void parallelEach(size_t n, int threads, const std::function<void(size_t, int)> &task) {
+    if (threads <= 1 || n <= 1) {
+        for (size_t k = 0; k < n; k++) task(k, 0);
+        return;
+    }
+    std::atomic<size_t> next(0);
+    std::atomic<bool> stop(false);
+    std::mutex m;
+    std::exception_ptr error;
+    auto work = [&](int w) {
+        while (!stop.load(std::memory_order_relaxed)) {
+            const size_t k = next.fetch_add(1);
+            if (k >= n) return;
+            try {
+                task(k, w);
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(m);
+                if (!error) error = std::current_exception();
+                stop = true;
+                return;
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    try {
+        for (size_t t = 0; t < std::min<size_t>((size_t)threads, n); t++) pool.emplace_back(work, (int)t);
+    } catch (...) {   /* a thread could not be started: stop the others, then report it */
+        stop = true;
+        for (std::thread &t : pool) t.join();
+        throw;
+    }
+    for (std::thread &t : pool) t.join();
+    if (error) std::rethrow_exception(error);
 }
 }
 

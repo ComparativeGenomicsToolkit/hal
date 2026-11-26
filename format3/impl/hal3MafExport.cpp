@@ -1317,7 +1317,7 @@ MafStats exportMaf(const Alignment &aln, const Genome *ref, const MafOptions &op
         vector<TopRange> ranges;
         for (const RefInterval &iv : intervals) ranges.push_back(TopRange{0, iv.seq, iv.start, iv.end});
         plan.reset(new UniversalPlanner(*index, ranges, opts.universalWhole, opts.chunk));
-        plan->run();
+        plan->run(threads);
     } else {
         chunks = chunkIntervals(intervals, opts.chunk);
     }

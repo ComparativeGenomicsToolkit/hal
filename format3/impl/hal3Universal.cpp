@@ -5,6 +5,9 @@
 #include "hal3Walk.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #ifdef __GLIBC__
@@ -93,49 +96,25 @@ class Blocks {
         _size++;
     }
     size_t size() const { return _size; }
-    /* Append everything to v, emptying this.  Freed blocks stay with the heap, which a
-     * large v does not reuse: their pages go back every 64 MB (moved counts), or the
-     * index would take twice its size while it is gathered. */
-    void moveTo(vector<Placement> &v, size_t &moved) {
-        for (vector<Placement> &b : _blocks) {
-            v.insert(v.end(), b.begin(), b.end());
-            moved += b.size() * sizeof(Placement);
-            vector<Placement>().swap(b);
-#ifdef __GLIBC__
-            if (moved >= ((size_t)64 << 20)) {
-                malloc_trim(0);
-                moved = 0;
-            }
-#endif
-        }
-        _blocks.clear();
-        _size = 0;
-    }
+    vector<vector<Placement>> &blocks() { return _blocks; }
 
   private:
     vector<vector<Placement>> _blocks;
     size_t _size = 0;
 };
 
-/* sort v on `threads` threads: parts sorted at once, then merged */
-void parallelSort(vector<Placement> &v, int threads) {
-    size_t parts = v.size() < ((size_t)1 << 20) ? 1 : (size_t)max(1, threads);
-    if (parts == 1) {
-        sort(v.begin(), v.end(), placementLess);
-        return;
+/* Freed blocks stay with the heap, which large vectors do not reuse: their pages go
+ * back every 64 MB freed, or the index would take twice its size while it is gathered. */
+void trimEvery64MB(atomic<size_t> &freed, size_t bytes) {
+#ifdef __GLIBC__
+    if (freed.fetch_add(bytes) + bytes >= ((size_t)64 << 20)) {
+        freed = 0;
+        malloc_trim(0);
     }
-    size_t step = (v.size() + parts - 1) / parts;
-    orderedParallel<char>(parts, threads,
-                          [&](size_t i) {
-                              size_t lo = min(v.size(), i * step), hi = min(v.size(), lo + step);
-                              sort(v.begin() + (ptrdiff_t)lo, v.begin() + (ptrdiff_t)hi, placementLess);
-                              return (char)0;
-                          },
-                          [](size_t, char &) {});
-    for (size_t w = step; w < v.size(); w *= 2)
-        for (size_t lo = 0; lo + w < v.size(); lo += 2 * w)
-            inplace_merge(v.begin() + (ptrdiff_t)lo, v.begin() + (ptrdiff_t)(lo + w),
-                          v.begin() + (ptrdiff_t)min(v.size(), lo + 2 * w), placementLess);
+#else
+    (void)freed;
+    (void)bytes;
+#endif
 }
 }
 
@@ -209,7 +188,8 @@ UniversalIndex::UniversalIndex(const Alignment &aln, const Genome *backbone, boo
         vector<Moments> bases;
     };
     vector<Worker> workers((size_t)nt);
-    orderedParallel<char>(
+    const auto lift0 = chrono::steady_clock::now();
+    parallelEach(
         tasks.size(), nt,
         [&](size_t k, int w) {
             Worker &W = workers[(size_t)w];
@@ -266,22 +246,143 @@ UniversalIndex::UniversalIndex(const Alignment &aln, const Genome *backbone, boo
                 for (const LiftPiece &p : left) place(p);
                 cur.swap(next);
             }
-            return (char)0;
-        },
-        [](size_t, char &) {});
+        });
+    _liftSeconds = chrono::duration<double>(chrono::steady_clock::now() - lift0).count();
 
-    /* gather, freeing the blocks as it goes, and sort */
-    size_t moved = 0;
+    /* Gather and sort, on the threads, freeing the blocks as they go.  A genome with many
+     * placements is cut into buckets of keys as it is gathered (splitters from a sample of
+     * it), and its buckets are sorted with the other genomes, largest first.  placementLess
+     * is a total order, so the result is the same for any number of threads. */
+    const auto sort0 = chrono::steady_clock::now();
+    atomic<size_t> freed(0);
+    vector<vector<vector<Placement> *>> blocksOf(ng);   /* per genome, its blocks in worker order */
+    vector<size_t> placed(ng, 0);
+    for (size_t r = 0; r < ng; r++)
+        for (Worker &W : workers)
+            if (W.cursors) {
+                for (vector<Placement> &b : W.anchored[r].blocks()) blocksOf[r].push_back(&b);
+                placed[r] += W.anchored[r].size();
+            }
+    struct Big {
+        size_t r;
+        vector<Placement> splitters;
+        vector<pair<size_t, size_t>> groups;   /* [first, last) of blocksOf[r] */
+        vector<vector<size_t>> at;             /* per group, per bucket: its count, then where it goes */
+        vector<size_t> bucketStart;            /* per bucket, and the end */
+        size_t bucket(const Placement &p) const {
+            return (size_t)(upper_bound(splitters.begin(), splitters.end(), p, placementLess) - splitters.begin());
+        }
+    };
+    vector<Big> bigs;
+    size_t bucketMin = (size_t)1 << 20;   /* HAL3_SORT_BUCKET_MIN: lower, for tests */
+    if (const char *e = getenv("HAL3_SORT_BUCKET_MIN"))
+        if (atoll(e) > 0) bucketMin = (size_t)atoll(e);
     for (size_t r = 0; r < ng; r++) {
-        size_t n = 0;
-        for (Worker &W : workers)
-            if (W.cursors) n += W.anchored[r].size();
-        vector<Placement> &v = _anchored[r];
-        v.reserve(n);
-        for (Worker &W : workers)
-            if (W.cursors) W.anchored[r].moveTo(v, moved);
-        parallelSort(v, nt);
+        const size_t n = placed[r];
+        if (nt == 1 || n < bucketMin) continue;
+        Big B;
+        B.r = r;
+        const size_t nb = min((size_t)4 * nt, max((size_t)2, n >> 18));
+        /* splitters: a sample of 64 a bucket, evenly spaced */
+        const size_t ns = min(n, nb * 64);
+        vector<Placement> sample;
+        sample.reserve(ns);
+        size_t i = 0, off = 0;
+        for (vector<Placement> *b : blocksOf[r]) {
+            while (i < ns) {
+                const size_t want = (size_t)((unsigned __int128)i * n / ns);
+                if (want >= off + b->size()) break;
+                sample.push_back((*b)[want - off]);
+                i++;
+            }
+            off += b->size();
+        }
+        sort(sample.begin(), sample.end(), placementLess);
+        for (size_t j = 1; j < nb; j++) B.splitters.push_back(sample[j * ns / nb]);
+        /* groups of blocks of about n / (4 threads) placements */
+        const size_t target = max((size_t)1, n / (4 * (size_t)nt));
+        size_t first = 0, acc = 0;
+        for (size_t k = 0; k < blocksOf[r].size(); k++) {
+            acc += blocksOf[r][k]->size();
+            if (acc >= target || k + 1 == blocksOf[r].size()) {
+                B.groups.emplace_back(first, k + 1);
+                first = k + 1;
+                acc = 0;
+            }
+        }
+        B.at.assign(B.groups.size(), vector<size_t>(nb, 0));
+        bigs.push_back(move(B));
     }
+    vector<pair<size_t, size_t>> groupTasks;   /* (big, group) */
+    for (size_t x = 0; x < bigs.size(); x++)
+        for (size_t g = 0; g < bigs[x].groups.size(); g++) groupTasks.emplace_back(x, g);
+    /* count each group's placements per bucket */
+    parallelEach(groupTasks.size(), nt, [&](size_t k, int) {
+        Big &B = bigs[groupTasks[k].first];
+        const size_t g = groupTasks[k].second;
+        vector<size_t> &c = B.at[g];
+        for (size_t j = B.groups[g].first; j < B.groups[g].second; j++)
+            for (const Placement &p : *blocksOf[B.r][j]) c[B.bucket(p)]++;
+    });
+    /* where each group's part of each bucket goes; the big genomes' vectors made */
+    for (Big &B : bigs) {
+        const size_t nb = B.splitters.size() + 1;
+        size_t pos = 0;
+        for (size_t b = 0; b < nb; b++) {
+            B.bucketStart.push_back(pos);
+            for (vector<size_t> &c : B.at) {
+                const size_t n = c[b];
+                c[b] = pos;
+                pos += n;
+            }
+        }
+        B.bucketStart.push_back(pos);
+    }
+    parallelEach(bigs.size(), nt, [&](size_t x, int) { _anchored[bigs[x].r].resize(placed[bigs[x].r]); });
+    /* each group's placements to their buckets, its blocks freed */
+    parallelEach(groupTasks.size(), nt, [&](size_t k, int) {
+        Big &B = bigs[groupTasks[k].first];
+        const size_t g = groupTasks[k].second;
+        vector<size_t> &at = B.at[g];
+        vector<Placement> &v = _anchored[B.r];
+        for (size_t j = B.groups[g].first; j < B.groups[g].second; j++) {
+            vector<Placement> &blk = *blocksOf[B.r][j];
+            for (const Placement &p : blk) v[at[B.bucket(p)]++] = p;
+            const size_t bytes = blk.capacity() * sizeof(Placement);
+            vector<Placement>().swap(blk);
+            trimEvery64MB(freed, bytes);
+        }
+    });
+    /* then the sorts: each big genome's buckets, and each other genome gathered and sorted */
+    struct SortTask {
+        size_t n, r, lo, hi;
+        bool gather;
+    };
+    vector<SortTask> sorts;
+    vector<char> isBig(ng, 0);
+    for (const Big &B : bigs) {
+        isBig[B.r] = 1;
+        for (size_t b = 0; b + 1 < B.bucketStart.size(); b++)
+            if (B.bucketStart[b + 1] > B.bucketStart[b])
+                sorts.push_back(SortTask{B.bucketStart[b + 1] - B.bucketStart[b], B.r, B.bucketStart[b], B.bucketStart[b + 1], false});
+    }
+    for (size_t r = 0; r < ng; r++)
+        if (!isBig[r] && placed[r] > 0) sorts.push_back(SortTask{placed[r], r, 0, placed[r], true});
+    stable_sort(sorts.begin(), sorts.end(), [](const SortTask &x, const SortTask &y) { return x.n > y.n; });
+    parallelEach(sorts.size(), nt, [&](size_t k, int) {
+        const SortTask &t = sorts[k];
+        vector<Placement> &v = _anchored[t.r];
+        if (t.gather) {
+            v.reserve(t.n);
+            for (vector<Placement> *b : blocksOf[t.r]) {
+                v.insert(v.end(), b->begin(), b->end());
+                const size_t bytes = b->capacity() * sizeof(Placement);
+                vector<Placement>().swap(*b);
+                trimEvery64MB(freed, bytes);
+            }
+        }
+        sort(v.begin() + (ptrdiff_t)t.lo, v.begin() + (ptrdiff_t)t.hi, placementLess);
+    });
     for (Worker &W : workers) {
         if (!W.cursors) continue;
         _flankless.insert(_flankless.end(), W.flankless.begin(), W.flankless.end());
@@ -294,6 +395,7 @@ UniversalIndex::UniversalIndex(const Alignment &aln, const Genome *backbone, boo
     sort(_flankless.begin(), _flankless.end(), [](const Placement &x, const Placement &y) {
         return x.genome() != y.genome() ? x.genome() < y.genome() : x.jcode < y.jcode;
     });
+    _sortSeconds = chrono::duration<double>(chrono::steady_clock::now() - sort0).count();
 
     /* every covered interval placed once: counts and bases agree */
     uint64_t want = 0, bases = 0, placedBases = 0;
@@ -391,26 +493,56 @@ int64_t UniversalPlanner::step(vector<Frame> &st, int64_t want, vector<Segment> 
     return cols;
 }
 
-void UniversalPlanner::run() {
+void UniversalPlanner::run(int threads) {
     _chunks.clear();
     _snaps.clear();
     _u = 0;
     _visited = 0;
     _maxDepth = 0;
     const size_t nb = _ranges.size() - (_whole ? _idx.flankless().size() : 0);
-    for (size_t r = 0; r < _ranges.size(); r++) {
+    /* each range's chunks, counting its columns from 0; the largest ranges first */
+    struct Part {
+        vector<Chunk> chunks;
+        vector<vector<Frame>> snaps;
+        int64_t cols = 0;
+        uint64_t visited = 0;
+        int maxDepth = 0;
+    };
+    vector<Part> parts(_ranges.size());
+    vector<size_t> order(_ranges.size());
+    for (size_t r = 0; r < order.size(); r++) order[r] = r;
+    stable_sort(order.begin(), order.end(),
+                [&](size_t x, size_t y) { return _ranges[x].end - _ranges[x].start > _ranges[y].end - _ranges[y].start; });
+    parallelEach(order.size(), threads, [&](size_t i, int) {
+        const size_t r = order[i];
         const TopRange &t = _ranges[r];
-        if (r >= nb) _visited++;   /* a flankless interval */
+        Part &p = parts[r];
+        if (r >= nb) p.visited++;   /* a flankless interval */
         vector<Frame> st{frame(t.g, _idx.code(t.g, t.seq, t.start), _idx.code(t.g, t.seq, t.end), false, 0)};
         for (;;) {
-            Chunk c{r, _u, 0, t.start + (st.empty() ? 0 : st[0].cur - st[0].lo)};
+            Chunk c{r, p.cols, 0, t.start + (st.empty() ? 0 : st[0].cur - st[0].lo)};
             vector<Frame> snap = st;
-            c.cols = step(st, _chunk, nullptr, _visited, _maxDepth);
+            c.cols = step(st, _chunk, nullptr, p.visited, p.maxDepth);
             if (c.cols == 0) break;
-            _chunks.push_back(c);
-            _snaps.push_back(move(snap));
-            _u += c.cols;
+            p.chunks.push_back(c);
+            p.snaps.push_back(move(snap));
+            p.cols += c.cols;
         }
+    });
+    size_t n = 0;
+    for (const Part &p : parts) n += p.chunks.size();
+    _chunks.reserve(n);
+    _snaps.reserve(n);
+    for (Part &p : parts) {
+        for (size_t j = 0; j < p.chunks.size(); j++) {
+            p.chunks[j].u0 += _u;
+            _chunks.push_back(p.chunks[j]);
+            _snaps.push_back(move(p.snaps[j]));
+        }
+        _u += p.cols;
+        _visited += p.visited;
+        _maxDepth = max(_maxDepth, p.maxDepth);
+        p = Part();
     }
     if (_whole && (_visited != _idx.placements() || _u != _idx.columns()))
         throw runtime_error("internal error: the universal axis visited " + to_string(_visited) + " of " +

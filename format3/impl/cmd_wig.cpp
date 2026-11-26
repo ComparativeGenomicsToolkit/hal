@@ -420,11 +420,11 @@ int main_wig(int argc, char **argv) {
         /* the axis, every column of it: the backbone's sequences, then the flankless */
         auto t0 = chrono::steady_clock::now();
         unique_ptr<UniversalIndex> index(new UniversalIndex(aln, backbone, leafInsertions, dupes, excluded, false, (int)threads));
-        const double indexSecs = secondsSince(t0);
+        const double indexSecs = secondsSince(t0), liftSecs = index->liftSeconds(), sortSecs = index->sortSeconds();
         vector<TopRange> topRanges;
         for (uint32_t q = 0; q < backbone->numSequences(); q++) topRanges.push_back(TopRange{0, q, 0, backbone->sequenceLength(q)});
         unique_ptr<UniversalPlanner> plan(new UniversalPlanner(*index, topRanges, true, PLAN_CHUNK));
-        plan->run();
+        plan->run((int)threads);
         const size_t nRanges = plan->ranges().size();
         vector<int64_t> rangeU0(nRanges, -1), rangeCols(nRanges, 0);
         for (size_t k = 0; k < plan->chunks(); k++) {
@@ -664,9 +664,10 @@ int main_wig(int argc, char **argv) {
         const double writeSecs = secondsSince(t0);
         char line[512];
         snprintf(line, sizeof line,
-                 "hal wig: %lld axis columns in %zu sequences (%.0f s: index %.0f, plan %.0f); %llu runs (%.0f s); %llu pieces for %zu genomes (%.0f s); "
+                 "hal wig: %lld axis columns in %zu sequences (%.0f s: index %.0f (lift %.0f, sort %.0f), plan %.0f); %llu runs (%.0f s); %llu pieces for %zu genomes (%.0f s); "
                  "%llu scores from %zu wigs (%.0f s); written (%.0f s); %.0f s in all",
-                 (long long)accumulate(rangeCols.begin(), rangeCols.end(), (int64_t)0), nRanges, axisSecs, indexSecs, axisSecs - indexSecs, (unsigned long long)nRuns, runSecs,
+                 (long long)accumulate(rangeCols.begin(), rangeCols.end(), (int64_t)0), nRanges, axisSecs, indexSecs, liftSecs, sortSecs, axisSecs - indexSecs,
+                 (unsigned long long)nRuns, runSecs,
                  (unsigned long long)nPieces, targets.size(), pieceSecs, (unsigned long long)values, wigs.size(), wigSecs, writeSecs,
                  secondsSince(started));
         cerr << line << endl;

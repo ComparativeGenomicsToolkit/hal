@@ -64,7 +64,7 @@ UniversalColumns::UniversalColumns(const Alignment &aln, const vector<RefInterva
         for (const RefInterval &iv : ranges) top.push_back(TopRange{0, iv.seq, iv.start, iv.end});
     }
     _plan.reset(new UniversalPlanner(*_index, top, whole, opts.chunk));
-    _plan->run();
+    _plan->run(workers);
     _axes = axisRanges(*_index, *_plan, opts.chunk);
     _workers.resize((size_t)workers);
 }
