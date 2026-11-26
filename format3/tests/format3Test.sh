@@ -644,12 +644,49 @@ for mode in "" --noDupes --leafInsertions; do
     bad=
     while read -r g k sizes runs; do
         [ "$k" = leaf ] || continue
-        "$BIN/hal" wig "$A" "$TMP/ax.wig" "$g" "$TMP/hw.wig" $mode --decimals 0 2>/dev/null || { bad="$bad $g(failed)"; continue; }
-        cmp -s <(python3 "$TMP/axis.py" due "$TMP/ax.maf" "$g" | LC_ALL=C sort) <(python3 "$TMP/axis.py" got "$TMP/hw.wig" | LC_ALL=C sort) ||
+        "$BIN/hal" wig "$A" "$TMP/ax.wig" "$g" "$TMP/hw.$g.wig" $mode --decimals 0 2>/dev/null || { bad="$bad $g(failed)"; continue; }
+        cmp -s <(python3 "$TMP/axis.py" due "$TMP/ax.maf" "$g" | LC_ALL=C sort) <(python3 "$TMP/axis.py" got "$TMP/hw.$g.wig" | LC_ALL=C sort) ||
             bad="$bad $g"
     done <"$TMP/u11.genomes"
     check "${mode:-default}: hal wig gives each leaf base its column's score, and no other base one" test -z "$bad"
+    # the wig in three pieces along the axis (as phyloU's windows), one gzipped
+    n=$(grep -c '^fixedStep' "$TMP/ax.wig")
+    rm -f "$TMP"/axp.*
+    awk -v n="$n" -v d="$TMP" '/^fixedStep/ {k++} {print > (d "/axp." int(3 * (k - 1) / n) ".wig")}' "$TMP/ax.wig"
+    gzip -f "$TMP/axp.1.wig"
+    leaves=$(awk '$2 == "leaf" {print $1}' "$TMP/u11.genomes" | paste -sd, -)
+    rm -rf "$TMP/hwd"
+    "$BIN/hal" wig "$A" "$TMP/axp.2.wig,$TMP/axp.0.wig,$TMP/axp.1.wig.gz" "$leaves" "$TMP/hwd" $mode --decimals 0 --threads 3 \
+        --axisSizes "$TMP/hw.sizes" 2>/dev/null
+    bad=
+    for g in ${leaves//,/ }; do cmp -s "$TMP/hw.$g.wig" "$TMP/hwd/$g.wig" || bad="$bad $g"; done
+    check "${mode:-default}: every leaf at once into a directory, from the wig in three pieces (one gzipped) on 3 threads, as one at a time" \
+        test -z "$bad" -a -n "$leaves"
+    check "${mode:-default}: hal wig --axisSizes is hal maf --axisSizes" cmp -s <(sort "$TMP/hw.sizes") <(sort "$TMP/ax.sizes")
+    g=${leaves%%,*}
+    check "${mode:-default}: hal wig refuses two wigs that score the same columns" \
+        sh -c "! '$BIN/hal' wig '$A' '$TMP/ax.wig,$TMP/axp.0.wig' '$g' '$TMP/x.out' $mode 2>'$TMP/x.err' && grep -q 'its own stretch' '$TMP/x.err'"
 done
+# (the last mode's wig, --leafInsertions)
+gzip -c "$TMP/ax.wig" >"$TMP/x.gz"
+head -c $(($(wc -c <"$TMP/x.gz") / 2)) "$TMP/x.gz" >"$TMP/x.wig.gz"
+check "hal wig refuses a gzipped wig cut short" \
+    sh -c "! '$BIN/hal' wig '$A' '$TMP/x.wig.gz' '$g' '$TMP/x.out' --leafInsertions 2>'$TMP/x.err' && grep -q 'cannot read' '$TMP/x.err'"
+{ cat "$TMP/ax.wig"; sed 's/^[0-9].*/nan/' "$TMP/ax.wig"; } >"$TMP/x.wig"
+rm -f "$TMP/x.out"
+check "hal wig: a later nan takes a column's score away (the last value given wins)" \
+    sh -c "'$BIN/hal' wig '$A' '$TMP/x.wig' '$g' '$TMP/x.out' --leafInsertions 2>/dev/null && test -f '$TMP/x.out' && ! grep -qv '^fixedStep' '$TMP/x.out'"
+# each column's score as a plain decimal of up to 15 digits (hal wig's own parser) and in exponent form (strtod)
+awk -v f="$TMP/fast.wig" -v e="$TMP/slow.wig" '/^fixedStep/ {print > f; print > e; next}
+    {c = $1; m = (c * 2654435761) % 999999999999937; k = c % 16; s = c % 3 == 0 ? "-" : c % 3 == 1 ? "+" : ""
+     d = sprintf("%.0f", m); while (length(d) <= k) d = "0" d
+     print s substr(d, 1, length(d) - k) (k ? "." substr(d, length(d) - k + 1) : "") > f
+     print s sprintf("%.0f", m) "e-" k > e}' "$TMP/ax.wig"
+rm -rf "$TMP/hwf" "$TMP/hws"
+"$BIN/hal" wig "$A" "$TMP/fast.wig" "$leaves" "$TMP/hwf" --leafInsertions --decimals 9 --threads 2 2>/dev/null
+"$BIN/hal" wig "$A" "$TMP/slow.wig" "$leaves" "$TMP/hws" --leafInsertions --decimals 9 --threads 2 2>/dev/null
+check "hal wig reads plain decimals as strtod reads the same numbers in exponent form" \
+    sh -c "diff -r '$TMP/hwf' '$TMP/hws' >/dev/null && test \$(cat '$TMP'/hwf/*.wig | grep -vc '^fixedStep') -gt 100"
 refuses "--axisRow without --universal" "$BIN/hal" maf "$A" "$TMP/x.maf" --axisRow
 refuses "hal wig with a sequence not on the axis" sh -c "printf 'fixedStep chrom=_axis.nope start=1 step=1\n1\n' >'$TMP/x.wig' && '$BIN/hal' wig '$A' '$TMP/x.wig' '$anc' '$TMP/x.out'"
 
