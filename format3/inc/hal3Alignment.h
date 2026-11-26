@@ -17,6 +17,7 @@
 #include "twobit64.h"
 #include "liftmap.h"
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -58,6 +59,8 @@ class Genome {
     mutable lmap_file *_hgn = nullptr;
     mutable std::vector<int64_t> _starts;      /* numSequences + 1 */
     mutable std::string _openError;            /* why _hgn could not be opened */
+    mutable std::atomic<bool> _hold{false};    /* read the .hgn into memory when opened */
+    mutable uint64_t _held = 0;                /* bytes of the .hgn in memory, if it is */
     mutable std::once_flag _dnaOpened;
     mutable lmap_io *_dna = nullptr;           /* the .2bit, for shared openDna handles */
     mutable std::string _dnaError;
@@ -85,6 +88,13 @@ class Alignment {
     tb_file *openDna(const Genome *g, bool shared = false) const;
     const Genome *root() const { return _genomes.empty() ? nullptr : _genomes[0].get(); }
     const Genome *genome(const std::string &name) const;    /* nullptr if absent */
+    /* These genomes' .hgn files read whole into memory, on `threads` threads, and opened
+     * from there: their branches' reads never reach the store again (for work that reads
+     * them through anyway, like the universal axis).  A genome already open keeps reading
+     * from the store.  Returns the bytes held.  Throws. */
+    uint64_t holdGenomeFiles(const std::vector<const Genome *> &genomes, int threads) const;
+    /* the bytes of every genome's .hgn held so far (after holdGenomeFiles calls return) */
+    uint64_t heldBytes() const;
 
   private:
     std::string _path;

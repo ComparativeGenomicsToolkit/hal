@@ -9,7 +9,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <memory>
+#include <new>
 #include <stdexcept>
+#include <sys/mman.h>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -82,13 +84,53 @@ void forEachTopInterval(const Genome *g, uint32_t seq, bool canonicalOnly, Curso
 
 namespace {
 
-/* Placements appended in blocks that double up to 64k entries: no vector's slack of up
- * to 2x while the index is built, and freed block by block as it is gathered. */
+/* A block of 1 MB or more mapped by itself, smaller ones from the heap: a mapped block's
+ * pages go back as soon as it is freed, and its unfilled end never takes any.  So the
+ * index does not take twice its size while it is gathered, with no trimming of the heap
+ * (which, with many threads, costs more than the gather).  A block that cannot be mapped
+ * (a process's mappings are limited: vm.max_map_count, often 65530) comes from the heap
+ * too; a header before the data says which. */
+template <class T> struct BlockAlloc {
+    typedef T value_type;
+    static const size_t MAP_MIN = (size_t)1 << 20, HEAD = 16;
+    static_assert(alignof(T) <= HEAD, "BlockAlloc: the header keeps T's alignment");
+    BlockAlloc() = default;
+    template <class U> BlockAlloc(const BlockAlloc<U> &) {}
+    T *allocate(size_t n) {
+        const size_t bytes = n * sizeof(T) + HEAD;
+        char *p = nullptr;
+        if (bytes >= MAP_MIN) {
+            void *m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (m != MAP_FAILED) {
+                p = (char *)m;
+                p[0] = 1;
+            }
+        }
+        if (!p) {
+            if (!(p = (char *)malloc(bytes))) throw bad_alloc();
+            p[0] = 0;
+        }
+        return (T *)(p + HEAD);
+    }
+    void deallocate(T *t, size_t n) {
+        char *p = (char *)t - HEAD;
+        if (p[0])
+            munmap(p, n * sizeof(T) + HEAD);
+        else
+            free(p);
+    }
+    template <class U> bool operator==(const BlockAlloc<U> &) const { return true; }
+    template <class U> bool operator!=(const BlockAlloc<U> &) const { return false; }
+};
+typedef vector<Placement, BlockAlloc<Placement>> Block;
+
+/* Placements appended in blocks that double up to 256k entries (6 MB): no vector's slack
+ * of up to 2x while the index is built, and freed block by block as it is gathered. */
 class Blocks {
   public:
     void push(const Placement &p) {
         if (_blocks.empty() || _blocks.back().size() == _blocks.back().capacity()) {
-            size_t cap = _blocks.empty() ? 64 : min<size_t>(2 * _blocks.back().capacity(), (size_t)1 << 16);
+            size_t cap = _blocks.empty() ? 64 : min<size_t>(2 * _blocks.back().capacity(), (size_t)1 << 18);
             _blocks.emplace_back();
             _blocks.back().reserve(cap);
         }
@@ -96,26 +138,12 @@ class Blocks {
         _size++;
     }
     size_t size() const { return _size; }
-    vector<vector<Placement>> &blocks() { return _blocks; }
+    vector<Block> &blocks() { return _blocks; }
 
   private:
-    vector<vector<Placement>> _blocks;
+    vector<Block> _blocks;
     size_t _size = 0;
 };
-
-/* Freed blocks stay with the heap, which large vectors do not reuse: their pages go
- * back every 64 MB freed, or the index would take twice its size while it is gathered. */
-void trimEvery64MB(atomic<size_t> &freed, size_t bytes) {
-#ifdef __GLIBC__
-    if (freed.fetch_add(bytes) + bytes >= ((size_t)64 << 20)) {
-        freed = 0;
-        malloc_trim(0);
-    }
-#else
-    (void)freed;
-    (void)bytes;
-#endif
-}
 }
 
 UniversalIndex::UniversalIndex(const Alignment &aln, const Genome *backbone, bool leafInsertions, bool dupes,
@@ -141,6 +169,16 @@ UniversalIndex::UniversalIndex(const Alignment &aln, const Genome *backbone, boo
     }
     for (const Genome *g : found) enroll(g);
     if (_genomes[0] != backbone) throw runtime_error("internal error: the backbone is not first in preorder");
+    /* the branches the lift reads through, held before anything opens them: those of the
+     * genomes with tasks below (and so of their ancestors below the backbone) */
+    const auto hold0 = chrono::steady_clock::now();
+    vector<const Genome *> read;
+    for (size_t r = 1; r < _genomes.size(); r++) {
+        const Genome *g = _genomes[r];
+        if (!excluded.count(g) && (allTops || leafInsertions || !g->children().empty())) read.push_back(g);
+    }
+    aln.holdGenomeFiles(read, threads);
+    _holdSeconds = chrono::duration<double>(chrono::steady_clock::now() - hold0).count();
     const size_t ng = _genomes.size();
     if (ng >= ((size_t)1 << 22)) throw runtime_error("too many genomes for --universal");
     _covered.assign(ng, 0);
@@ -254,13 +292,12 @@ UniversalIndex::UniversalIndex(const Alignment &aln, const Genome *backbone, boo
      * it), and its buckets are sorted with the other genomes, largest first.  placementLess
      * is a total order, so the result is the same for any number of threads. */
     const auto sort0 = chrono::steady_clock::now();
-    atomic<size_t> freed(0);
-    vector<vector<vector<Placement> *>> blocksOf(ng);   /* per genome, its blocks in worker order */
+    vector<vector<Block *>> blocksOf(ng);   /* per genome, its blocks in worker order */
     vector<size_t> placed(ng, 0);
     for (size_t r = 0; r < ng; r++)
         for (Worker &W : workers)
             if (W.cursors) {
-                for (vector<Placement> &b : W.anchored[r].blocks()) blocksOf[r].push_back(&b);
+                for (Block &b : W.anchored[r].blocks()) blocksOf[r].push_back(&b);
                 placed[r] += W.anchored[r].size();
             }
     struct Big {
@@ -288,7 +325,7 @@ UniversalIndex::UniversalIndex(const Alignment &aln, const Genome *backbone, boo
         vector<Placement> sample;
         sample.reserve(ns);
         size_t i = 0, off = 0;
-        for (vector<Placement> *b : blocksOf[r]) {
+        for (Block *b : blocksOf[r]) {
             while (i < ns) {
                 const size_t want = (size_t)((unsigned __int128)i * n / ns);
                 if (want >= off + b->size()) break;
@@ -346,11 +383,9 @@ UniversalIndex::UniversalIndex(const Alignment &aln, const Genome *backbone, boo
         vector<size_t> &at = B.at[g];
         vector<Placement> &v = _anchored[B.r];
         for (size_t j = B.groups[g].first; j < B.groups[g].second; j++) {
-            vector<Placement> &blk = *blocksOf[B.r][j];
+            Block &blk = *blocksOf[B.r][j];
             for (const Placement &p : blk) v[at[B.bucket(p)]++] = p;
-            const size_t bytes = blk.capacity() * sizeof(Placement);
-            vector<Placement>().swap(blk);
-            trimEvery64MB(freed, bytes);
+            Block().swap(blk);
         }
     });
     /* then the sorts: each big genome's buckets, and each other genome gathered and sorted */
@@ -374,11 +409,9 @@ UniversalIndex::UniversalIndex(const Alignment &aln, const Genome *backbone, boo
         vector<Placement> &v = _anchored[t.r];
         if (t.gather) {
             v.reserve(t.n);
-            for (vector<Placement> *b : blocksOf[t.r]) {
+            for (Block *b : blocksOf[t.r]) {
                 v.insert(v.end(), b->begin(), b->end());
-                const size_t bytes = b->capacity() * sizeof(Placement);
-                vector<Placement>().swap(*b);
-                trimEvery64MB(freed, bytes);
+                Block().swap(*b);
             }
         }
         sort(v.begin() + (ptrdiff_t)t.lo, v.begin() + (ptrdiff_t)t.hi, placementLess);
@@ -392,6 +425,9 @@ UniversalIndex::UniversalIndex(const Alignment &aln, const Genome *backbone, boo
         }
     }
     workers.clear();
+#ifdef __GLIBC__
+    malloc_trim(0);   /* the small blocks' pages, once */
+#endif
     sort(_flankless.begin(), _flankless.end(), [](const Placement &x, const Placement &y) {
         return x.genome() != y.genome() ? x.genome() < y.genome() : x.jcode < y.jcode;
     });

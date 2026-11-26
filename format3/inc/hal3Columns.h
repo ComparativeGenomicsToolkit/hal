@@ -63,7 +63,8 @@ class UniversalColumns {
   public:
     /* The columns of these backbone ranges (sorted, disjoint), or of the whole alignment
      * when ranges is empty.  workers: how many threads will call chunk() at once (and
-     * build the index).  Throws std::runtime_error. */
+     * build the index).  The branches the index reads through are held in memory from
+     * then on (hal3Universal.h).  Throws std::runtime_error. */
     UniversalColumns(const Alignment &alignment, const std::vector<RefInterval> &ranges, const ColumnOptions &opts,
                      int workers);
     ~UniversalColumns();

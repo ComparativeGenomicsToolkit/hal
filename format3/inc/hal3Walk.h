@@ -156,8 +156,10 @@ void orderedParallel(size_t n, int threads, const std::function<R(size_t, int)> 
         }
         return;
     }
+    /* Each hand-off wakes one thread at most: a result wakes the consumer only if it is
+     * the next one due, and each result consumed makes room for one more to be taken. */
     std::mutex m;
-    std::condition_variable cv;
+    std::condition_variable room, ready;
     std::vector<std::unique_ptr<R>> done(n);
     size_t taken = 0, consumed = 0, ahead = 2 * (size_t)threads;
     bool stop = false;
@@ -165,14 +167,15 @@ void orderedParallel(size_t n, int threads, const std::function<R(size_t, int)> 
     auto fail = [&]() {   /* with m held */
         if (!error) error = std::current_exception();
         stop = true;
-        cv.notify_all();
+        room.notify_all();
+        ready.notify_all();
     };
     auto work = [&](int w) {
         for (;;) {
             size_t k;
             {
                 std::unique_lock<std::mutex> lock(m);
-                cv.wait(lock, [&]() { return stop || taken >= n || taken < consumed + ahead; });
+                room.wait(lock, [&]() { return stop || taken >= n || taken < consumed + ahead; });
                 if (stop || taken >= n) return;
                 k = taken++;
             }
@@ -180,7 +183,7 @@ void orderedParallel(size_t n, int threads, const std::function<R(size_t, int)> 
                 std::unique_ptr<R> r(new R(produce(k, w)));
                 std::lock_guard<std::mutex> lock(m);
                 done[k] = std::move(r);
-                cv.notify_all();
+                if (k == consumed) ready.notify_one();
             } catch (...) {
                 std::lock_guard<std::mutex> lock(m);
                 fail();
@@ -195,7 +198,7 @@ void orderedParallel(size_t n, int threads, const std::function<R(size_t, int)> 
         {
             std::lock_guard<std::mutex> lock(m);
             stop = true;
-            cv.notify_all();
+            room.notify_all();
         }
         for (std::thread &t : pool) t.join();
         throw;
@@ -204,7 +207,7 @@ void orderedParallel(size_t n, int threads, const std::function<R(size_t, int)> 
         std::unique_ptr<R> r;
         {
             std::unique_lock<std::mutex> lock(m);
-            cv.wait(lock, [&]() { return stop || done[k]; });
+            ready.wait(lock, [&]() { return stop || done[k]; });
             if (stop) break;
             r = std::move(done[k]);
         }
@@ -217,7 +220,11 @@ void orderedParallel(size_t n, int threads, const std::function<R(size_t, int)> 
         }
         std::lock_guard<std::mutex> lock(m);
         consumed = k + 1;
-        cv.notify_all();
+        room.notify_one();
+    }
+    {
+        std::lock_guard<std::mutex> lock(m);   /* any thread still waiting: everything is taken */
+        room.notify_all();
     }
     for (std::thread &t : pool) t.join();
     if (error) std::rethrow_exception(error);

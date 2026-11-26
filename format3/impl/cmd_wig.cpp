@@ -5,9 +5,10 @@
  * The scores are streamed.  First every base of every genome asked for is mapped to its
  * column -- up to its top base, then through the axis -- as pieces sorted by column, and
  * the axis is freed.  Then the wigs are read once, each on a thread, and each block of
- * columns read is copied to the bases its pieces hold.  Memory is the axis and the
- * pieces while the bases are mapped, then the pieces and a score per base of each genome,
- * whatever the wigs' size.
+ * columns read is copied to the bases its pieces hold.  Memory is the branches lifted
+ * through (the .hgn files of the targets and the ancestors, read whole first), the axis
+ * and the pieces while the bases are mapped, then the branches, the pieces and a score
+ * per base of each genome, whatever the wigs' size.
  */
 #include "hal3Alignment.h"
 #include "hal3Cli.h"
@@ -54,9 +55,10 @@ static const char *WIG_USAGE =
     "(made if missing) holding GENOME.wig for each.  For one genome, out is a file, - for\n"
     "stdout, or an existing directory.  Sequences are named as the genome's\n"
     "(--ucscSequenceNames: genome.sequence).  The output is the same for any --threads.\n"
-    "Memory: the axis and the mapping while the bases are mapped (the axis tens of GB for\n"
-    "hundreds of genomes), then 24 bytes per piece of the mapping and 4 per base of each\n"
-    "genome.\n"
+    "Memory: the branches lifted through (the .hgn files of the targets and the ancestors,\n"
+    "read whole first), the axis and the mapping while the bases are mapped (together tens\n"
+    "of GB for hundreds of genomes), then the branches, 24 bytes per piece of the mapping\n"
+    "and 4 per base of each genome.\n"
     "options (as the export's):\n"
     "  --noDupes            columns with one copy per genome\n"
     "  --leafInsertions     leaves' bases with no parent have columns\n"
@@ -113,16 +115,6 @@ struct Target {
     vector<float> score;      /* per base; NaN: none */
     uint64_t inColumns = 0, projected = 0;
 };
-
-/* n tasks on `threads` threads, each with the thread's number. */
-void parallelFor(size_t n, int threads, const function<void(size_t, int)> &task) {
-    orderedParallel<char>(
-        n, threads, [&](size_t k, int w) -> char {
-            task(k, w);
-            return 0;
-        },
-        [](size_t, char &) {});
-}
 
 /* A number as atof reads it: for plain decimals of up to 15 digits and 22 after the
  * point the quotient of two exact doubles, which is the correctly rounded value. */
@@ -417,10 +409,17 @@ int main_wig(int argc, char **argv) {
         if (toDirectory && !isDirectory(outPath) && mkdir(outPath.c_str(), 0777) != 0 && !isDirectory(outPath))
             throw runtime_error("cannot make the directory " + outPath + ": " + strerror(errno));
 
-        /* the axis, every column of it: the backbone's sequences, then the flankless */
+        /* the targets' branches, read whole first (each base is lifted through them), then
+         * the axis, every column of it: the backbone's sequences, then the flankless */
         auto t0 = chrono::steady_clock::now();
+        vector<const Genome *> lifted;
+        for (const Target &t : targets) lifted.push_back(t.genome);
+        aln.holdGenomeFiles(lifted, (int)threads);
+        const double targetHoldSecs = secondsSince(t0);   /* counted in the index's time */
         unique_ptr<UniversalIndex> index(new UniversalIndex(aln, backbone, leafInsertions, dupes, excluded, false, (int)threads));
-        const double indexSecs = secondsSince(t0), liftSecs = index->liftSeconds(), sortSecs = index->sortSeconds();
+        const double indexSecs = secondsSince(t0), holdSecs = targetHoldSecs + index->holdSeconds(), liftSecs = index->liftSeconds(),
+                     sortSecs = index->sortSeconds();
+        const uint64_t heldBytes = aln.heldBytes();
         vector<TopRange> topRanges;
         for (uint32_t q = 0; q < backbone->numSequences(); q++) topRanges.push_back(TopRange{0, q, 0, backbone->sequenceLength(q)});
         unique_ptr<UniversalPlanner> plan(new UniversalPlanner(*index, topRanges, true, PLAN_CHUNK));
@@ -450,33 +449,73 @@ int main_wig(int argc, char **argv) {
         const double axisSecs = secondsSince(t0);
 
         /* the runs of top bases, by code, of the genomes a base of a target can top out
-         * in: the targets and their ancestors */
+         * in: the targets and their ancestors.  In chunk order, as one pass would give
+         * them: batches of consecutive chunks count theirs, then write them in place. */
         t0 = chrono::steady_clock::now();
         vector<vector<Run>> runs((size_t)index->genomes());
-        vector<char> onPath((size_t)index->genomes(), 0);
+        vector<int> pathOf((size_t)index->genomes(), -1);
+        vector<size_t> path;
         for (const Target &t : targets)
-            for (const Genome *a = t.genome; a; a = a == backbone ? nullptr : a->parent()) onPath[(size_t)index->rank(a)] = 1;
+            for (const Genome *a = t.genome; a; a = a == backbone ? nullptr : a->parent()) {
+                const size_t r = (size_t)index->rank(a);
+                if (pathOf[r] < 0) {
+                    pathOf[r] = (int)path.size();
+                    path.push_back(r);
+                }
+            }
         {
+            const size_t nc = plan->chunks(), np = path.size();
+            vector<size_t> cut{0};   /* batches [cut[b], cut[b+1]) of about equal columns */
+            const int64_t want = max<int64_t>(1, plan->columns() / (16 * threads));
+            int64_t acc = 0;
+            for (size_t k = 0; k < nc; k++)
+                if ((acc += plan->chunk(k).cols) >= want || k + 1 == nc) {
+                    cut.push_back(k + 1);
+                    acc = 0;
+                }
+            const size_t nb = cut.size() - 1;
+            vector<uint64_t> at(nb * np, 0);   /* per batch, per genome on the path: its count, then where it goes */
+            /* each thread counts in its own row, copied to or from at once a batch: batches
+             * next to each other share cache lines */
             vector<vector<Segment>> segs((size_t)threads);
-            orderedParallel<vector<pair<int, Run>>>(
-                plan->chunks(), (int)threads,
-                [&](size_t k, int w) {
+            vector<vector<uint64_t>> rows((size_t)threads, vector<uint64_t>(np));
+            parallelEach(nb, (int)threads, [&](size_t b, int w) {
+                vector<uint64_t> &c = rows[(size_t)w];
+                fill(c.begin(), c.end(), 0);
+                for (size_t k = cut[b]; k < cut[b + 1]; k++) {
+                    plan->segments(k, segs[(size_t)w]);
+                    for (const Segment &sg : segs[(size_t)w])
+                        if (pathOf[(size_t)sg.g] >= 0) c[(size_t)pathOf[(size_t)sg.g]]++;
+                }
+                copy(c.begin(), c.end(), at.begin() + (ptrdiff_t)(b * np));
+            });
+            vector<uint64_t> total(np, 0);
+            for (size_t p = 0; p < np; p++)
+                for (size_t b = 0; b < nb; b++) {
+                    const uint64_t n = at[b * np + p];
+                    at[b * np + p] = total[p];
+                    total[p] += n;
+                }
+            parallelEach(np, (int)threads, [&](size_t p, int) { runs[path[p]].resize(total[p]); });
+            parallelEach(nb, (int)threads, [&](size_t b, int w) {
+                vector<uint64_t> &c = rows[(size_t)w];
+                copy(at.begin() + (ptrdiff_t)(b * np), at.begin() + (ptrdiff_t)((b + 1) * np), c.begin());
+                for (size_t k = cut[b]; k < cut[b + 1]; k++) {
                     const UniversalPlanner::Chunk &ch = plan->chunk(k);
                     plan->segments(k, segs[(size_t)w]);
-                    vector<pair<int, Run>> out;
-                    for (const Segment &sg : segs[(size_t)w])
-                        if (onPath[(size_t)sg.g])
-                            out.push_back({sg.g, Run{index->code(sg.g, sg.seq, sg.pos), ch.u0 - rangeU0[ch.range] + sg.u, (uint32_t)sg.len,
-                                                     (uint32_t)ch.range << 1 | (uint32_t)sg.rev}});
-                    return out;
-                },
-                [&](size_t, vector<pair<int, Run>> &out) {
-                    for (const auto &x : out) runs[(size_t)x.first].push_back(x.second);
-                });
+                    for (const Segment &sg : segs[(size_t)w]) {
+                        const int p = pathOf[(size_t)sg.g];
+                        if (p >= 0)
+                            runs[(size_t)sg.g][c[(size_t)p]++] = Run{index->code(sg.g, sg.seq, sg.pos), ch.u0 - rangeU0[ch.range] + sg.u, (uint32_t)sg.len,
+                                                              (uint32_t)ch.range << 1 | (uint32_t)sg.rev};
+                    }
+                }
+            });
         }
+        const double placeSecs = secondsSince(t0);
         uint64_t nRuns = 0;
         for (const auto &v : runs) nRuns += v.size();
-        parallelFor(runs.size(), (int)threads, [&](size_t g, int) {
+        parallelEach(runs.size(), (int)threads, [&](size_t g, int) {
             auto less = [](const Run &a, const Run &b) { return a.code < b.code; };
             if (!is_sorted(runs[g].begin(), runs[g].end(), less)) sort(runs[g].begin(), runs[g].end(), less);
         });
@@ -500,6 +539,7 @@ int main_wig(int argc, char **argv) {
         for (int64_t w = 0; w < threads; w++) caches.emplace_back(new CursorCache((size_t)4 << 20, 64));
         vector<vector<Piece>> pieces(nRanges);
         uint64_t nPieces = 0;
+        double consumeSecs = 0;
         orderedParallel<vector<pair<uint32_t, Piece>>>(
             windows.size(), (int)threads,
             [&](size_t k, int w) {
@@ -520,7 +560,7 @@ int main_wig(int argc, char **argv) {
                     if (!unmapped.empty()) tops.emplace_back(a, unmapped);
                     cur.swap(next);
                 }
-                vector<pair<uint32_t, Piece>> out;
+                vector<pair<uint32_t, Piece>> out;   /* by axis sequence, then column: the consumer copies runs of them */
                 for (auto &tp : tops) {
                     const int rank = index->rank(tp.first);
                     if (rank < 0 || (rank > 0 && !index->covered(rank))) continue;   /* the backbone: every base a column */
@@ -556,18 +596,29 @@ int main_wig(int argc, char **argv) {
                         }
                     }
                 }
+                sort(out.begin(), out.end(), [](const pair<uint32_t, Piece> &x, const pair<uint32_t, Piece> &y) {
+                    return x.first != y.first ? x.first < y.first : pieceLess(x.second, y.second);
+                });
                 return out;
             },
             [&](size_t, vector<pair<uint32_t, Piece>> &out) {
-                for (const auto &x : out) pieces[x.first].push_back(x.second);
+                const auto c0 = chrono::steady_clock::now();
+                for (size_t i = 0, j; i < out.size(); i = j) {
+                    for (j = i + 1; j < out.size() && out[j].first == out[i].first;) j++;
+                    vector<Piece> &v = pieces[out[i].first];
+                    if (v.capacity() < v.size() + (j - i)) v.reserve(max(2 * v.capacity(), v.size() + (j - i)));
+                    for (size_t x = i; x < j; x++) v.push_back(out[x].second);
+                }
                 nPieces += out.size();
+                consumeSecs += secondsSince(c0);
             });
+        const double mapSecs = secondsSince(t0);
         caches.clear();
         /* the axis is no longer needed */
         runs = vector<vector<Run>>();
         plan.reset();
         index.reset();
-        parallelFor(nRanges, (int)threads, [&](size_t r, int) {
+        parallelEach(nRanges, (int)threads, [&](size_t r, int) {
             if (!is_sorted(pieces[r].begin(), pieces[r].end(), pieceLess)) sort(pieces[r].begin(), pieces[r].end(), pieceLess);
             pieces[r].shrink_to_fit();
         });
@@ -664,11 +715,13 @@ int main_wig(int argc, char **argv) {
         const double writeSecs = secondsSince(t0);
         char line[512];
         snprintf(line, sizeof line,
-                 "hal wig: %lld axis columns in %zu sequences (%.0f s: index %.0f (lift %.0f, sort %.0f), plan %.0f); %llu runs (%.0f s); %llu pieces for %zu genomes (%.0f s); "
-                 "%llu scores from %zu wigs (%.0f s); written (%.0f s); %.0f s in all",
-                 (long long)accumulate(rangeCols.begin(), rangeCols.end(), (int64_t)0), nRanges, axisSecs, indexSecs, liftSecs, sortSecs, axisSecs - indexSecs,
-                 (unsigned long long)nRuns, runSecs,
-                 (unsigned long long)nPieces, targets.size(), pieceSecs, (unsigned long long)values, wigs.size(), wigSecs, writeSecs,
+                 "hal wig: %lld axis columns in %zu sequences (%.0f s: index %.0f (%.1f GB of branches read %.0f, lift %.0f, sort %.0f), plan %.0f); "
+                 "%llu runs (%.0f s: placed %.0f); %llu pieces for %zu genomes (%.0f s: mapped %.0f, of it collected %.0f); %llu scores from %zu wigs (%.0f s); "
+                 "written (%.0f s); %.0f s in all",
+                 (long long)accumulate(rangeCols.begin(), rangeCols.end(), (int64_t)0), nRanges, axisSecs, indexSecs, heldBytes / 1e9, holdSecs,
+                 liftSecs, sortSecs, axisSecs - indexSecs,
+                 (unsigned long long)nRuns, runSecs, placeSecs,
+                 (unsigned long long)nPieces, targets.size(), pieceSecs, mapSecs, consumeSecs, (unsigned long long)values, wigs.size(), wigSecs, writeSecs,
                  secondsSince(started));
         cerr << line << endl;
         return 0;

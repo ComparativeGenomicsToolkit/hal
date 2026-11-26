@@ -4,12 +4,53 @@
 #include "hal3Alignment.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 using namespace std;
 
 namespace hal3 {
+
+namespace {
+/* a member read whole into memory: the handle owns the bytes */
+struct Held {
+    char *data;
+    int64_t n;
+};
+
+int64_t heldRead(void *ctx, void *buf, int64_t off, int64_t len) {
+    const Held *h = (const Held *)ctx;
+    if (off < 0 || off > h->n) return -1;
+    const int64_t n = min(len, h->n - off);
+    memcpy(buf, h->data + off, (size_t)n);
+    return n;
+}
+
+void heldClose(void *ctx) {
+    Held *h = (Held *)ctx;
+    free(h->data);
+    delete h;
+}
+
+const lmap_io_backend HELD = {"hal3-held", heldRead, heldClose};
+
+/* io's bytes, in a new handle; io is closed */
+lmap_io *readWhole(lmap_io *io, const string &path) {
+    unique_ptr<lmap_io, void (*)(lmap_io *)> in(io, lmap_io_close);
+    const int64_t n = lmap_io_size(io), STEP = (int64_t)16 << 20;
+    if (n < 0) throw runtime_error("cannot read " + path);
+    unique_ptr<Held, void (*)(void *)> h(new Held{(char *)malloc((size_t)max<int64_t>(n, 1)), n}, heldClose);
+    if (!h->data) throw runtime_error("no memory to hold " + path + " (" + to_string(n) + " bytes)");
+    for (int64_t off = 0; off < n; off += STEP)
+        if (lmap_pread(io, h->data + off, off, min(STEP, n - off)) != 0) throw runtime_error("cannot read " + path);
+    lmap_io *out = lmap_io_open_backend(&HELD, h.get(), n);
+    if (!out) throw runtime_error("no memory to hold " + path);
+    h.release();
+    return out;
+}
+}
 
 /* Nothing is thrown out of call_once: an exception leaving it relies on pthread_once
  * unwinding, which some runtimes (musl, ThreadSanitizer) do not support -- the other
@@ -19,6 +60,10 @@ void Genome::open() const {
         string path = _alignment->path() + ":" + _entry->hgnPath;
         try {
             lmap_io *io = _alignment->store().openMember(_entry->hgnPath);
+            if (io && _hold) {
+                io = readWhole(io, path);
+                _held = (uint64_t)lmap_io_size(io);
+            }
             lmap_file *f = lmap_open_io(io, 1);
             if (!f) throw runtime_error("cannot open genome file " + path);
             const char *g = lmap_meta_get(f, "hal.genome");
@@ -120,6 +165,41 @@ tb_file *Alignment::openDna(const Genome *g, bool shared) const {
         throw runtime_error("cannot read " + e->dnaPath + " of " + _path);
     }
     return f;
+}
+
+uint64_t Alignment::holdGenomeFiles(const vector<const Genome *> &genomes, int threads) const {
+    for (const Genome *g : genomes) g->_hold = true;
+    atomic<size_t> next(0);
+    auto work = [&]() {
+        for (size_t k; (k = next.fetch_add(1)) < genomes.size();) {
+            try {
+                genomes[k]->open();
+            } catch (...) {   /* thrown again below, by the genome that failed */
+            }
+        }
+    };
+    vector<thread> pool;
+    for (size_t t = 1; t < min((size_t)max(threads, 1), genomes.size()); t++) {
+        try {
+            pool.emplace_back(work);
+        } catch (...) {   /* fewer threads */
+            break;
+        }
+    }
+    work();
+    for (thread &t : pool) t.join();
+    uint64_t bytes = 0;
+    for (const Genome *g : genomes) {
+        g->open();
+        bytes += g->_held;
+    }
+    return bytes;
+}
+
+uint64_t Alignment::heldBytes() const {
+    uint64_t bytes = 0;
+    for (auto &g : _genomes) bytes += g->_held;
+    return bytes;
 }
 
 const Genome *Alignment::genome(const string &name) const {

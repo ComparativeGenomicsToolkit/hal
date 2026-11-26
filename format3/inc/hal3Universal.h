@@ -87,7 +87,9 @@ struct Moments {
 class UniversalIndex {
   public:
     /* The top intervals of every genome below backbone (covered: placed; with allTops,
-     * the others are counted too), on `threads` threads.  Throws std::runtime_error. */
+     * the others are counted too), on `threads` threads.  The branches it reads through --
+     * of the genomes it places or counts -- are first read whole into memory
+     * (Alignment::holdGenomeFiles) and stay held.  Throws std::runtime_error. */
     UniversalIndex(const Alignment &alignment, const Genome *backbone, bool leafInsertions, bool dupes,
                    const std::set<const Genome *> &excluded, bool allTops, int threads);
 
@@ -110,7 +112,9 @@ class UniversalIndex {
     uint64_t placements() const { return _placements; }   /* covered intervals, flankless ones included */
     int64_t columns() const { return _columns; }          /* the backbone's bases plus the covered intervals' */
 
-    /* wall time of the build's two steps: the flank lifts, then the gather and sort */
+    /* the build's steps' wall times: reading the branches into memory, the flank lifts,
+     * then the gather and sort */
+    double holdSeconds() const { return _holdSeconds; }
     double liftSeconds() const { return _liftSeconds; }
     double sortSeconds() const { return _sortSeconds; }
 
@@ -125,7 +129,7 @@ class UniversalIndex {
     std::vector<Moments> _topBases, _allBases;
     uint64_t _placements = 0;
     int64_t _columns = 0;
-    double _liftSeconds = 0, _sortSeconds = 0;
+    double _holdSeconds = 0, _liftSeconds = 0, _sortSeconds = 0;
 };
 
 /* A top-level range: bases [start, end) of sequence seq of the genome ranked g. */
