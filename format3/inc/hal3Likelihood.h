@@ -186,6 +186,12 @@ class LikWriter {
     int64_t nextChunkBases() const;
     void put(const void *p, size_t n);
 };
+
+/* A copy of likelihood file in (what names it in errors) at path out with its sequences
+ * renamed: those that renames has, to their new names.  Only the footer changes; the
+ * chunks are copied as they are.  Throws std::runtime_error. */
+void renameLikSequences(lmap_io *in, const std::string &what, const std::map<std::string, std::string> &renames,
+                        const std::string &out);
 }
 
 #endif

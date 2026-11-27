@@ -25,6 +25,7 @@ namespace hal3 {
 namespace {
 
 typedef vector<pair<string, int64_t>> SeqTable;
+const map<string, string> NO_RENAMES;
 
 struct LmapGuard {
     lmap_file *f = nullptr;
@@ -65,6 +66,67 @@ bool fits(lmap_file *f, const string &name, const string &parent) {
 
 typedef map<string, pair<bool, string>> MetaEdits;   /* hal.meta.KEY: set, or (false) removed */
 
+/* x renamed by m, or x */
+const string &renamed(const map<string, string> &m, const string &x) {
+    auto it = m.find(x);
+    return it == m.end() ? x : it->second;
+}
+
+SeqTable renamed(SeqTable t, const map<string, string> &m) {
+    for (auto &s : t) s.first = renamed(m, s.first);
+    return t;
+}
+
+/* Does f's axis b name a sequence that m renames? */
+bool renamesParent(lmap_file *f, const map<string, string> &m) {
+    if (m.empty()) return false;
+    for (uint32_t i = 0; i < lmap_n_members(f, 1); i++)
+        if (m.count(lmap_member_at(f, 1, i)->name)) return true;
+    return false;
+}
+
+/* A copy of the .2bit in (closed) at out with its sequences renamed by m: every base and
+ * mask as it was, in the same version of the format. */
+void renameDna(lmap_io *in, const map<string, string> &m, const string &out, const string &what) {
+    unique_ptr<tb_file, void (*)(tb_file *)> t(tb_open_io(in, 1), tb_close);
+    if (!t) {
+        lmap_io_close(in);
+        throw runtime_error("cannot read " + what);
+    }
+    vector<string> names;
+    for (uint32_t i = 0; i < tb_n_seqs(t.get()); i++) names.push_back(renamed(m, tb_name(t.get(), i)));
+    vector<const char *> p;
+    for (const string &n : names) p.push_back(n.c_str());
+    tb_writer *w = tb_writer_open(out.c_str(), p.data(), (uint32_t)p.size(), tb_version(t.get()) == 0 ? TB_WRITE_V0 : 0);
+    if (!w) throw runtime_error("cannot write " + out + ": " + strerror(errno));
+    vector<char> buf((size_t)1 << 24);
+    bool ok = true;
+    for (uint32_t i = 0; ok && i < names.size(); i++) {
+        const int64_t len = tb_length(t.get(), i);
+        ok = len >= 0 && tb_writer_begin(w) == 0;
+        for (int64_t at = 0; ok && at < len; at += (int64_t)buf.size()) {
+            const int64_t k = min<int64_t>((int64_t)buf.size(), len - at);
+            ok = tb_fetch(t.get(), i, at, at + k, buf.data(), 0) == 0 && tb_writer_append(w, buf.data(), (size_t)k) == 0;
+        }
+        ok = ok && tb_writer_end(w) == 0;
+    }
+    char err[256] = "";
+    if (tb_writer_close(w, err, sizeof err) != 0 || !ok) throw runtime_error("cannot rewrite " + what + (*err ? string(": ") + err : ""));
+}
+
+/* A genome's .2bit (role "") or likelihoods anew at tmp, its sequences renamed by m;
+ * false (and in left open) for a member that names none. */
+bool renameFile(lmap_io *in, const string &role, const map<string, string> &m, const string &tmp, const string &what) {
+    if (role.empty()) {
+        renameDna(in, m, tmp, what);
+        return true;
+    }
+    if (role != "lik") return false;
+    unique_ptr<lmap_io, void (*)(lmap_io *)> own(in, lmap_io_close);
+    renameLikSequences(in, what, m, tmp);
+    return true;
+}
+
 /* Would the edits change genome file f's metadata? */
 bool changesMeta(lmap_file *f, const MetaEdits &edits) {
     for (auto &kv : edits) {
@@ -76,9 +138,14 @@ bool changesMeta(lmap_file *f, const MetaEdits &edits) {
 
 /* A copy of genome file src for genome `name` with parent `parent`: the names in its
  * metadata changed, and for the root ("" parent) its branch dropped.  runs: the branch's
- * runs instead of src's, in child order.  edits: changes to its hal.meta.* keys. */
+ * runs instead of src's, in child order.  edits: changes to its hal.meta.* keys.
+ * aNames, bNames: its own sequences' and its parent's renamed. */
 void rewriteHgn(lmap_file *src, const string &name, const string &parent, const string &out,
-                const vector<lmap_hit> *runs = nullptr, const MetaEdits *edits = nullptr) {
+                const vector<lmap_hit> *runs = nullptr, const MetaEdits *edits = nullptr,
+                const map<string, string> *aNames = nullptr, const map<string, string> *bNames = nullptr) {
+    static const map<string, string> none;
+    if (!aNames) aNames = &none;
+    if (!bNames) bNames = &none;
     lmap_builder *b = lmap_builder_open(out.c_str(), HGN_PROFILE, 0, nullptr);
     if (!b) throw runtime_error("cannot write " + out);
     auto ok = [&](int rc) {
@@ -110,12 +177,12 @@ void rewriteHgn(lmap_file *src, const string &name, const string &parent, const 
     }
     for (uint32_t i = 0; i < lmap_n_members(src, 0); i++) {
         const lmap_member *m = lmap_member_at(src, 0, i);
-        ok(lmap_builder_add_member(b, 0, m->name, m->length));
+        ok(lmap_builder_add_member(b, 0, renamed(*aNames, m->name).c_str(), m->length));
     }
     if (!parent.empty()) {
         for (uint32_t i = 0; i < lmap_n_members(src, 1); i++) {
             const lmap_member *m = lmap_member_at(src, 1, i);
-            ok(lmap_builder_add_member(b, 1, m->name, m->length));
+            ok(lmap_builder_add_member(b, 1, renamed(*bNames, m->name).c_str(), m->length));
         }
         if (runs)
             for (const lmap_hit &h : *runs) ok(lmap_builder_add_run(b, h.a_member, h.b_member, h.a, h.b, h.len, h.strand));
@@ -374,8 +441,10 @@ void Update::replace(const string &donorPath, const vector<string> &genomes) {
         changedBelow(g);   /* its likelihoods come from the donor's subtree now */
         if (n.removeDupes) _log.push_back("--removeDupes does not apply to the replacement of " + g);
         if (!n.meta.empty()) _log.push_back("metadata set for " + g + " before it was replaced does not apply");
+        if (!n.seqNames.empty()) _log.push_back("sequences of " + g + " renamed before it was replaced keep the donor's names");
         n.removeDupes = false;
         n.meta.clear();
+        n.seqNames.clear();
         n.hgn = Source{d, e->hgnPath};
         n.dna = Source{d, e->dnaPath};
         for (auto &kv : n.members)
@@ -453,6 +522,33 @@ void Update::unsetGenomeMeta(const string &genome, const string &key) {
     if (!has) throw runtime_error("--unsetGenomeMeta: " + genome + " has no metadata " + key);
     n.meta[key] = {false, ""};
     _log.push_back("removed the metadata " + key + " of " + genome);
+}
+
+void Update::renameSequences(const string &genome, const vector<pair<string, string>> &renames) {
+    Node &n = need(genome);
+    LmapGuard f;
+    f.f = openHgn(*n.hgn.store, n.hgn.member);
+    const SeqTable t = table(f.f, 0);
+    vector<string> now;   /* the names so far in this update */
+    map<string, size_t> at;
+    for (size_t i = 0; i < t.size(); i++) {
+        now.push_back(renamed(n.seqNames, t[i].first));
+        at[now.back()] = i;
+    }
+    vector<string> next = now;
+    for (auto &r : renames) {
+        auto it = at.find(r.first);
+        if (it == at.end()) throw runtime_error("--renameSequences: " + genome + " has no sequence " + r.first);
+        if (r.second.empty()) throw runtime_error("--renameSequences: an empty name for " + r.first);
+        next[it->second] = r.second;
+    }
+    set<string> seen;
+    for (const string &x : next)
+        if (!seen.insert(x).second) throw runtime_error("--renameSequences: " + genome + " would have two sequences named " + x);
+    n.seqNames.clear();
+    for (size_t i = 0; i < t.size(); i++)
+        if (next[i] != t[i].first) n.seqNames[t[i].first] = next[i];
+    _log.push_back("renamed " + to_string(renames.size()) + " sequence" + (renames.size() == 1 ? "" : "s") + " of " + genome);
 }
 
 void Update::setBranchLength(const string &genome, double length) {
@@ -546,10 +642,10 @@ vector<string> Update::check() {
             problems.push_back(g + ": " + e.what());
             continue;
         }
-        own[g] = table(f.f, 0);
+        own[g] = renamed(table(f.f, 0), n.seqNames);
         if (n.parent.empty()) continue;
         if (!own.count(n.parent)) continue;   /* the parent's own file failed: reported already */
-        if (table(f.f, 1) != own[n.parent]) {
+        if (renamed(table(f.f, 1), _nodes.at(n.parent).seqNames) != own[n.parent]) {
             if (lmap_n_members(f.f, 1) == 0)
                 problems.push_back(g + ": its genome file has no branch (it was a root), so it cannot go below " + n.parent);
             else
@@ -573,7 +669,8 @@ vector<string> Update::check() {
         }
         const SeqTable &st = own[g];
         bool same = tb_n_seqs(t) == st.size();
-        for (uint32_t i = 0; same && i < st.size(); i++) same = st[i].first == tb_name(t, i) && tb_length(t, i) == st[i].second;
+        for (uint32_t i = 0; same && i < st.size(); i++)
+            same = st[i].first == renamed(n.seqNames, tb_name(t, i)) && tb_length(t, i) == st[i].second;
         tb_close(t);
         if (!same) problems.push_back(g + ": its DNA does not match its sequence table");
     }
@@ -592,7 +689,7 @@ vector<string> Update::check() {
                 const SeqTable &st = own[g];
                 bool same = lf->numSequences() == st.size();
                 for (uint32_t i = 0; same && i < st.size(); i++)
-                    same = lf->sequenceName(i) == st[i].first && lf->sequenceLength(i) == st[i].second;
+                    same = renamed(n.seqNames, lf->sequenceName(i)) == st[i].first && lf->sequenceLength(i) == st[i].second;
                 if (!same) problems.push_back(g + ": its likelihoods are not for its sequences");
             } catch (exception &e) {
                 problems.push_back(g + ": " + e.what());
@@ -686,29 +783,35 @@ void Update::write(const string &out, bool directory) {
         e.numSequences = t.size();
         e.length = 0;
         for (auto &s : t) e.length += (uint64_t)s.second;
+        const map<string, string> &pnames = e.parent.empty() ? NO_RENAMES : _nodes.at(e.parent).seqNames;
         lmap_io *io;
-        if (!n.removeDupes && !changesMeta(f.f, n.meta) && fits(f.f, e.name, e.parent)) {
+        if (!n.removeDupes && n.seqNames.empty() && !renamesParent(f.f, pnames) && !changesMeta(f.f, n.meta) &&
+            fits(f.f, e.name, e.parent)) {
             io = n.hgn.store->openMember(n.hgn.member);
         } else {
             string tmp = scratch.file(genomeFileStem(e.name) + ".hgn");
             vector<lmap_hit> runs;
             if (n.removeDupes && !e.parent.empty()) runs = canonicalRuns(f.f, e.name, _log);
-            rewriteHgn(f.f, e.name, e.parent, tmp, n.removeDupes ? &runs : nullptr, &n.meta);
+            rewriteHgn(f.f, e.name, e.parent, tmp, n.removeDupes ? &runs : nullptr, &n.meta, &n.seqNames, &pnames);
             io = lmap_io_open_file(tmp.c_str());
             _log.push_back("rewrote the genome file of " + e.name);
         }
         e.hgnCrc = put(e.hgnPath, io, &e.hgnBytes);
         lmap_io_close(io);
-        if (!e.dnaPath.empty()) {
-            io = openSource(n.dna);
-            e.dnaCrc = put(e.dnaPath, io, &e.dnaBytes);
-            lmap_io_close(io);
-        }
-        for (MemberRef &mr : e.members) {
-            io = openSource(n.members.at(mr.role));
-            mr.crc = put(mr.path, io, &mr.bytes);
-            lmap_io_close(io);
-        }
+        /* the DNA and members: copied, or with renamed sequences anew */
+        auto copy = [&](const Source &src, const string &role, const string &path, uint64_t *bytes) {
+            string tmp = scratch.file(genomeFileStem(e.name) + (role.empty() ? ".2bit" : memberExtension(role)));
+            lmap_io *in = openSource(src);
+            if (!n.seqNames.empty() && renameFile(in, role, n.seqNames, tmp, src.member)) {
+                in = lmap_io_open_file(tmp.c_str());
+                _log.push_back("rewrote the " + (role.empty() ? string("DNA") : role + " member") + " of " + e.name);
+            }
+            uint32_t crc = put(path, in, bytes);
+            lmap_io_close(in);
+            return crc;
+        };
+        if (!e.dnaPath.empty()) e.dnaCrc = copy(n.dna, "", e.dnaPath, &e.dnaBytes);
+        for (MemberRef &mr : e.members) mr.crc = copy(n.members.at(mr.role), mr.role, mr.path, &mr.bytes);
     }
     if (w) {
         w->putBytes(MANIFEST_NAME, m.text());
@@ -739,8 +842,22 @@ void Update::writeInPlace() {
         renames.push_back({tmp, _path + "/" + member});
         return c;
     };
-    /* a file that is only copied (DNA, members): as it is, under a new name, or anew */
-    auto plain = [&](const Source &src, const string &path, uint64_t *bytes, uint32_t *crc) {
+    /* a file that is only copied (DNA, members): as it is, under a new name, or anew --
+     * or, for a genome whose sequences are renamed, rewritten with the new names */
+    auto plain = [&](const Source &src, const string &path, uint64_t *bytes, uint32_t *crc, const string &role,
+                     const Node &n, const string &genome) {
+        if (!n.seqNames.empty()) {
+            string tmp = scratch.file(genomeFileStem(genome) + (role.empty() ? ".2bit" : memberExtension(role)));
+            lmap_io *in = openSource(src);
+            if (renameFile(in, role, n.seqNames, tmp, src.member)) {
+                in = lmap_io_open_file(tmp.c_str());
+                *crc = put(path, in, bytes);
+                lmap_io_close(in);
+                _log.push_back("rewrote the " + (role.empty() ? string("DNA") : role + " member") + " of " + genome);
+                return;
+            }
+            lmap_io_close(in);
+        }
         bool input = src.store == _in.get();
         auto was = before.find(path);
         auto from = input ? before.find(src.member) : before.end();
@@ -767,7 +884,9 @@ void Update::writeInPlace() {
         e.numSequences = t.size();
         e.length = 0;
         for (auto &s : t) e.length += (uint64_t)s.second;
-        bool fit = !n.removeDupes && !changesMeta(f.f, n.meta) && fits(f.f, e.name, e.parent);
+        const map<string, string> &pnames = e.parent.empty() ? NO_RENAMES : _nodes.at(e.parent).seqNames;
+        bool fit = !n.removeDupes && n.seqNames.empty() && !renamesParent(f.f, pnames) && !changesMeta(f.f, n.meta) &&
+                   fits(f.f, e.name, e.parent);
         /* unchanged: the input's own member, under its own name, as it is */
         auto was = before.find(e.hgnPath);
         auto from = before.find(n.hgn.member);
@@ -786,15 +905,15 @@ void Update::writeInPlace() {
                 string tmp = scratch.file(genomeFileStem(e.name) + ".hgn");
                 vector<lmap_hit> runs;
                 if (n.removeDupes && !e.parent.empty()) runs = canonicalRuns(f.f, e.name, _log);
-                rewriteHgn(f.f, e.name, e.parent, tmp, n.removeDupes ? &runs : nullptr, &n.meta);
+                rewriteHgn(f.f, e.name, e.parent, tmp, n.removeDupes ? &runs : nullptr, &n.meta, &n.seqNames, &pnames);
                 io = lmap_io_open_file(tmp.c_str());
                 _log.push_back("rewrote the genome file of " + e.name);
             }
             e.hgnCrc = put(e.hgnPath, io, &e.hgnBytes);
             lmap_io_close(io);
         }
-        if (!e.dnaPath.empty()) plain(n.dna, e.dnaPath, &e.dnaBytes, &e.dnaCrc);
-        for (MemberRef &mr : e.members) plain(n.members.at(mr.role), mr.path, &mr.bytes, &mr.crc);
+        if (!e.dnaPath.empty()) plain(n.dna, e.dnaPath, &e.dnaBytes, &e.dnaCrc, "", n, e.name);
+        for (MemberRef &mr : e.members) plain(n.members.at(mr.role), mr.path, &mr.bytes, &mr.crc, mr.role, n, e.name);
     }
     if (w) {
         for (const string &member : w->members())

@@ -5,8 +5,10 @@
 #include "hal3Cli.h"
 #include "hal3Update.h"
 
+#include <fstream>
 #include <getopt.h>
 #include <iostream>
+#include <set>
 #include <sstream>
 
 using namespace std;
@@ -44,6 +46,11 @@ static const char *UPDATE_USAGE =
     "  --genomeMeta G:KEY=VALUE  set G's metadata KEY (halSetMetadata --genome); G's file\n"
     "                         is rewritten\n"
     "  --unsetGenomeMeta G:KEY  remove G's metadata KEY\n"
+    "  --renameSequences G:FILE  rename G's sequences as FILE says, a line OLD<tab>NEW each\n"
+    "                         (halRenameSequences' file), all at once (so names may be\n"
+    "                         swapped).  G's file, its children's, its .2bit and its\n"
+    "                         likelihoods are rewritten with the new names\n"
+    "  --renameSequence G:OLD=NEW  rename one of G's sequences\n"
     "options:\n"
     "  --inPlace              change in.hal itself: for a single file, one crash-safe\n"
     "                         transaction whose cost is the new data, not the file\n"
@@ -78,7 +85,7 @@ int main_update(int argc, char **argv) {
     return runCommand("update", [&]() {
         enum {
             REMOVE = 1000, PRUNE, EXTRACT, KEEP, GRAFT, REPLACE, RENAME, BRANCH_LENGTH, REMOVE_DUPES, META, UNSET_META, GENOME_META,
-            UNSET_GENOME_META, IN_PLACE, DIRECTORY, DRY_RUN
+            UNSET_GENOME_META, RENAME_SEQUENCES, RENAME_SEQUENCE, IN_PLACE, DIRECTORY, DRY_RUN
         };
         static const option longOpts[] = {{"remove", required_argument, nullptr, REMOVE},
                                           {"prune", required_argument, nullptr, PRUNE},
@@ -93,6 +100,8 @@ int main_update(int argc, char **argv) {
                                           {"unsetMeta", required_argument, nullptr, UNSET_META},
                                           {"genomeMeta", required_argument, nullptr, GENOME_META},
                                           {"unsetGenomeMeta", required_argument, nullptr, UNSET_GENOME_META},
+                                          {"renameSequences", required_argument, nullptr, RENAME_SEQUENCES},
+                                          {"renameSequence", required_argument, nullptr, RENAME_SEQUENCE},
                                           {"inPlace", no_argument, nullptr, IN_PLACE},
                                           {"directory", no_argument, nullptr, DIRECTORY},
                                           {"dryRun", no_argument, nullptr, DRY_RUN},
@@ -108,7 +117,7 @@ int main_update(int argc, char **argv) {
             case DRY_RUN: dryRun = true; break;
             case 'h': cout << UPDATE_USAGE; return 0;
             default:
-                if (c < REMOVE || c > UNSET_GENOME_META) throw CliError("bad option");
+                if (c < REMOVE || c > RENAME_SEQUENCE) throw CliError("bad option");
                 ops.push_back({c, optarg});
             }
         }
@@ -156,6 +165,31 @@ int main_update(int argc, char **argv) {
             case UNSET_GENOME_META: {
                 auto gk = splitFirst(op.second, ':', "--unsetGenomeMeta");
                 u.unsetGenomeMeta(gk.first, gk.second);
+                break;
+            }
+            case RENAME_SEQUENCES: {
+                auto gf = splitFirst(op.second, ':', "--renameSequences");
+                ifstream in(gf.second);
+                if (!in) throw runtime_error("cannot read " + gf.second);
+                vector<pair<string, string>> renames;
+                set<string> olds, news;
+                string line;
+                for (size_t n = 1; getline(in, line); n++) {
+                    if (line.empty()) continue;
+                    size_t tab = line.find('\t');
+                    if (tab == string::npos || tab == 0 || tab + 1 == line.size() || line.find('\t', tab + 1) != string::npos)
+                        throw runtime_error(gf.second + " line " + to_string(n) + ": not OLD<tab>NEW");
+                    renames.push_back({line.substr(0, tab), line.substr(tab + 1)});
+                    if (!olds.insert(renames.back().first).second) throw runtime_error(gf.second + ": " + renames.back().first + " is renamed twice");
+                    if (!news.insert(renames.back().second).second) throw runtime_error(gf.second + ": " + renames.back().second + " is a new name twice");
+                }
+                u.renameSequences(gf.first, renames);
+                break;
+            }
+            case RENAME_SEQUENCE: {
+                auto gs = splitFirst(op.second, ':', "--renameSequence");
+                auto on = splitFirst(gs.second, '=', "--renameSequence");
+                u.renameSequences(gs.first, {on});
                 break;
             }
             }

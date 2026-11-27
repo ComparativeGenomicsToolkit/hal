@@ -1697,6 +1697,25 @@ rm -rf "$TMP/u1" "$TMP/u2"; "$BIN/hal" unpack "$P" "$TMP/u1" >/dev/null 2>&1; "$
 check "--unsetMeta and --unsetGenomeMeta give back the alignment as it was" diff -r "$TMP/u1" "$TMP/u2"
 refuses "--unsetMeta of a key the alignment does not have" "$BIN/hal" update "$P" "$TMP/u.bad.hal" --unsetMeta nosuchkey
 refuses "--unsetGenomeMeta of a key the genome does not have" "$BIN/hal" update "$P" "$TMP/u.bad.hal" --unsetGenomeMeta "$l1:nosuchkey"
+# --renameSequences, against halRenameSequences before conversion: the genome's file, its
+# children's and its .2bit carry the new names, and nothing else changes
+rq=$("$BIN/hal" stats "$P" --sequences "$mid" | cut -d, -f1)
+printf '%s\trenamed.%s\n' "$rq" "$rq" >"$TMP/u.ren.tsv"
+if [ -x "$BIN/halRenameSequences" ]; then
+    cp "$TMP/r7.hdf5.hal" "$TMP/u.ren.hdf5.hal"
+    "$BIN/halRenameSequences" "$TMP/u.ren.hdf5.hal" "$mid" "$TMP/u.ren.tsv" >/dev/null 2>&1
+    rm -rf "$TMP/u.ren3"; "$BIN/hal" convert "$TMP/u.ren.hdf5.hal" "$TMP/u.ren3" --directory >/dev/null 2>&1
+    "$BIN/hal" update "$P" "$TMP/u.ren.hal" --renameSequences "$mid:$TMP/u.ren.tsv" >/dev/null 2>&1
+    rm -rf "$TMP/u1"; "$BIN/hal" unpack "$TMP/u.ren.hal" "$TMP/u1" >/dev/null 2>&1
+    check "--renameSequences ($mid's $rq): every file as halRenameSequences and conversion give" \
+        sh -c "'$BIN/hal' validate '$TMP/u.ren.hal' >/dev/null && diff -r '$TMP/u1/genomes' '$TMP/u.ren3/genomes'"
+fi
+"$BIN/hal" update "$P" "$TMP/u.ren.hal" --renameSequence "$mid:$rq=renamed.$rq" >/dev/null 2>&1
+cp "$TMP/u.ren.hal" "$TMP/u.ren2.hal"
+"$BIN/hal" update --inPlace "$TMP/u.ren2.hal" --renameSequence "$mid:renamed.$rq=$rq" >/dev/null 2>&1
+rm -rf "$TMP/u1" "$TMP/u2"; "$BIN/hal" unpack "$P" "$TMP/u1" >/dev/null 2>&1; "$BIN/hal" unpack "$TMP/u.ren2.hal" "$TMP/u2" >/dev/null 2>&1
+check "--renameSequence and back, in place: every file as it was" diff -r "$TMP/u1" "$TMP/u2"
+refuses "--renameSequence of a sequence the genome does not have" "$BIN/hal" update "$P" "$TMP/u.bad.hal" --renameSequence "$mid:nosuchseq=x"
 
 echo "ancestral likelihoods:"
 # Independent check: in a hal maf column where every genome has at most one row, the
@@ -1848,6 +1867,12 @@ check "pruning below an ancestor notes that its subtree likelihoods are out of d
 cp "$TMP/l1.hal" "$TMP/lr.hal"
 check "renaming in place renames the likelihoods too (no copy)" \
     sh -c "'$BIN/hal' update --inPlace '$TMP/lr.hal' --rename $mid=RenamedAnc >/dev/null 2>&1 && '$BIN/hal' validate '$TMP/lr.hal' >/dev/null && '$BIN/hal' ls '$TMP/lr.hal' | grep -q 'RenamedAnc.hlk'"
+rq=$("$BIN/hal" stats "$TMP/l1.hal" --sequences "$mid" | cut -d, -f1)
+"$BIN/hal" update "$TMP/l1.hal" "$TMP/lq.hal" --renameSequence "$mid:$rq=renamed.$rq" >/dev/null 2>&1
+"$BIN/hal" update "$TMP/lq.hal" "$TMP/lq2.hal" --renameSequence "$mid:renamed.$rq=$rq" >/dev/null 2>&1
+rm -rf "$TMP/u1" "$TMP/u2"; "$BIN/hal" unpack "$TMP/l1.hal" "$TMP/u1" >/dev/null 2>&1; "$BIN/hal" unpack "$TMP/lq2.hal" "$TMP/u2" >/dev/null 2>&1
+check "renaming $mid's sequence renames it in its likelihoods (valid), and back gives every file as it was" \
+    sh -c "'$BIN/hal' validate '$TMP/lq.hal' >/dev/null && '$BIN/hal' fasta '$TMP/lq.hal' '$mid' --likelihoods | grep -q '^renamed\\.' && diff -r '$TMP/u1' '$TMP/u2'"
 rm -rf "$TMP/ld"; "$BIN/hal" unpack "$TMP/l1.hal" "$TMP/ld" >/dev/null 2>&1
 lik=$(ls "$TMP/ld/genomes/"*.hlk | head -1)
 printf '\x55' | dd of="$lik" bs=1 seek=200 conv=notrunc 2>/dev/null

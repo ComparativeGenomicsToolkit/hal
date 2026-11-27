@@ -546,4 +546,62 @@ void LikWriter::close() {
         throw runtime_error("cannot rename " + _partial + " to " + _path + ": " + strerror(errno));
     }
 }
+
+void renameLikSequences(lmap_io *in, const string &what, const map<string, string> &renames, const string &out) {
+    unique_ptr<LikFile> f = LikFile::open(in, false, what);   /* the checks of a reader */
+    vector<string> names;
+    for (uint32_t i = 0; i < f->numSequences(); i++) {
+        auto it = renames.find(f->sequenceName(i));
+        names.push_back(it == renames.end() ? f->sequenceName(i) : it->second);
+    }
+    unsigned char h[HEADER];
+    if (lmap_pread(in, h, 0, HEADER) != 0) throw runtime_error(what + ": cannot read the header");
+    const uint64_t fo = get64(h + 16), fl = get64(h + 24);
+    vector<unsigned char> foot((size_t)fl);
+    if (fl && lmap_pread(in, foot.data(), (int64_t)fo, (int64_t)fl) != 0) throw runtime_error(what + ": cannot read the footer");
+    /* the footer up to its sequence table, the table anew, then the rest */
+    Cursor c{foot.data(), foot.data() + foot.size(), what};
+    c.u32();
+    c.u32();
+    uint32_t nd = c.u32();
+    c.need((size_t)nd * 4);
+    c.p += (size_t)nd * 4;
+    for (uint32_t i = 0, n = c.u32(); i < n; i++) {
+        c.str(1 << 20);
+        c.str(1 << 30);
+    }
+    string nf((const char *)foot.data(), (size_t)(c.p - foot.data()));
+    uint32_t n = c.u32();
+    put32(nf, n);
+    for (uint32_t i = 0; i < n; i++) {
+        c.str(1 << 16);
+        if (names[i].empty() || names[i].size() > (1 << 16)) throw runtime_error(what + ": a bad sequence name");
+        put32(nf, (uint32_t)names[i].size());
+        nf += names[i];
+        put64(nf, c.u64());
+        put64(nf, c.u64());
+    }
+    nf.append((const char *)c.p, (size_t)(c.end - c.p));
+    string hh((const char *)h, HEADER), lenCrc;
+    put64(lenCrc, nf.size());
+    put32(lenCrc, crc(nf.data(), nf.size()));
+    hh.replace(24, 12, lenCrc);
+    string hcrc;
+    put32(hcrc, crc(hh.data(), 60));
+    hh.replace(60, 4, hcrc);
+    FILE *o = fopen(out.c_str(), "wb");
+    if (!o) throw runtime_error("cannot write " + out + ": " + strerror(errno));
+    bool ok = fwrite(hh.data(), 1, hh.size(), o) == hh.size();
+    vector<char> buf((size_t)16 << 20);
+    for (uint64_t at = HEADER; ok && at < fo;) {
+        size_t k = (size_t)min<uint64_t>(buf.size(), fo - at);
+        ok = lmap_pread(in, buf.data(), (int64_t)at, (int64_t)k) == 0 && fwrite(buf.data(), 1, k, o) == k;
+        at += k;
+    }
+    ok = ok && fwrite(nf.data(), 1, nf.size(), o) == nf.size();
+    if (fclose(o) != 0 || !ok) {
+        unlink(out.c_str());
+        throw runtime_error("cannot write " + out);
+    }
+}
 }

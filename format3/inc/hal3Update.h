@@ -74,6 +74,11 @@ class Update {
      * set a key, or remove one it has. */
     void setGenomeMeta(const std::string &genome, const std::string &key, const std::string &value);
     void unsetGenomeMeta(const std::string &genome, const std::string &key);
+    /* Rename sequences of a genome (old, new), all at once, so names may be swapped; the
+     * genome's sequences must end up with distinct names.  Its genome file, its
+     * children's, its .2bit and its likelihoods are rewritten with the new names, their
+     * contents as they were. */
+    void renameSequences(const std::string &genome, const std::vector<std::pair<std::string, std::string>> &renames);
     /* A genome's member of this role (e.g. "lik") from a local file, replacing any it
      * has; or none. */
     void setMember(const std::string &genome, const std::string &role, const std::string &file);
@@ -107,6 +112,7 @@ class Update {
         std::map<std::string, Source> members;   /* by role */
         bool removeDupes = false;                /* its branch: canonical copies only */
         std::map<std::string, std::pair<bool, std::string>> meta;   /* KEY: set to a value, or (false) removed */
+        std::map<std::string, std::string> seqNames;                /* its sequences renamed: old name -> new */
     };
     std::string _path;
     std::unique_ptr<Store> _in;
