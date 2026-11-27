@@ -97,8 +97,10 @@ def bases(path):
             for p in range(bs, be): c[key + (p,)] += 1
     return c
 mode, x, y = sys.argv[1:4]
-if mode == "within":        # every base of x is a base of y
+if mode == "within":        # every base of x is a base of y (as often)
     print("ok" if not (bases(x) - bases(y)) else "OUTSIDE")
+elif mode == "setwithin":   # every base of x is a base of y
+    print("ok" if set(bases(x)) <= set(bases(y)) else "OUTSIDE")
 elif open(x).read() == open(y).read():
     print("bytes")
 else:
@@ -136,6 +138,116 @@ PYEOF
     done
     echo "  ok   $((nb + nbase)) runs: $nb byte-identical, $nbase the same aligned bases grouped differently"
     echo "  ok   $ndup --noDupes runs pick from the traversed copies ($ndupAgree agree with halLiftover's pointers)"
+
+    # PSL: byte-identical, or the same aligned base pairs with the same match, mismatch,
+    # repeat-match and N totals per query/target sequence pair (the line grouping can
+    # differ as for BED).  halRandGen's DNA is the same in every genome, so mismatches
+    # are not exercised here (they were checked against halLiftover on evolver).
+    cat >"$TMP/pslcmp.py" <<'PYEOF'
+import sys, collections
+def load(path, named):
+    pairs, counts = collections.Counter(), collections.Counter()
+    for line in open(path):
+        f = line.rstrip("\n").split("\t")
+        if named: f = f[1:]
+        c = list(map(int, f[0:4]))
+        qs, ts, qn, qsize, tn, tsize = f[8][0], f[8][1], f[9], int(f[10]), f[13], int(f[14])
+        sizes, qst, tst = ([int(x) for x in f[k].rstrip(",").split(",")] for k in (18, 19, 20))
+        if sum(sizes) != sum(c): return None
+        for k in range(4): counts[(qn, tn, k)] += c[k]
+        for sz, q, t in zip(sizes, qst, tst):
+            for i in range(sz):
+                qp = q + i if qs != "-" else qsize - 1 - (q + i)
+                tp = t + i if ts != "-" else tsize - 1 - (t + i)
+                pairs[(qn, tn, qp, tp, (qs == "-") != (ts == "-"))] += 1
+    return pairs, counts
+x, y = sys.argv[1:3]
+if open(x).read() == open(y).read(): print("bytes")
+else:
+    a, b = load(x, len(sys.argv) > 3), load(y, len(sys.argv) > 3)
+    print("bases" if a is not None and a == b else "DIFFERENT")
+PYEOF
+    np=0; npb=0
+    for src in "${genomes[@]:0:3}"; do
+        "$BIN/halStats" --sequenceStats "$src" "$H" | awk -F', ' 'NR>1 && $2>0 {print $1"\t"$2}' >"$TMP/seqs"
+        # random BED6 lines of every strand, BED12 lines, and each sequence whole (as
+        # cactus-hal2chains asks)
+        awk 'BEGIN{srand(11)} {n[NR]=$1; l[NR]=$2} END{for (i=0;i<30;i++){k=1+int(rand()*NR); w=1+int(rand()*3000); s=int(rand()*l[k]); if(s+w>l[k]) w=l[k]-s; if(w<1) continue;
+            printf "%s\t%d\t%d\tr%d\t0\t%s\n", n[k], s, s+w, i, substr("+-.", 1+int(rand()*3), 1);
+            if (w>=4) {h=int(w/2); printf "%s\t%d\t%d\tb%d\t0\t%s\t%d\t%d\t0,0,0\t2\t%d,%d,\t0,%d,\n", n[k], s, s+w, i, substr("+-", 1+int(rand()*2), 1), s, s+w, h-1, w-h, h >"/dev/stderr"}}
+            for (k=1;k<=NR;k++) printf "%s\t0\t%d\twhole%d\t0\t+\n", n[k], l[k], k}' "$TMP/seqs" >"$TMP/p6.bed" 2>"$TMP/p12.bed"
+        for tgt in "${genomes[@]}"; do
+            [ "$src" = "$tgt" ] && continue
+            for bed in p6 p12; do
+                "$BIN/halLiftover" "$H" "$src" "$TMP/$bed.bed" "$tgt" "$TMP/hal.psl" --outPSL 2>/dev/null
+                "$BIN/hal" liftover "$A" "$src" "$TMP/$bed.bed" "$tgt" "$TMP/f3.psl" --outPSL 2>/dev/null
+                case $(python3 "$TMP/pslcmp.py" "$TMP/hal.psl" "$TMP/f3.psl") in
+                    bytes) np=$((np + 1)) ;;
+                    bases) npb=$((npb + 1)) ;;
+                    *) echo "  FAIL $src -> $tgt $bed --outPSL: different aligned bases or counts"; fails=$((fails + 1)) ;;
+                esac
+            done
+        done
+    done
+    echo "  ok   --outPSL, $((np + npb)) runs: $np byte-identical, $npb the same base pairs and counts grouped differently"
+    "$BIN/halLiftover" "$H" "${genomes[1]}" "$TMP/p6.bed" "${genomes[2]}" "$TMP/hal.psl" --outPSLWithName 2>/dev/null
+    "$BIN/hal" liftover "$A" "${genomes[1]}" "$TMP/p6.bed" "${genomes[2]}" "$TMP/f3.psl" --outPSLWithName 2>/dev/null
+    check "--outPSLWithName as halLiftover's" sh -c "python3 '$TMP/pslcmp.py' '$TMP/hal.psl' '$TMP/f3.psl' named | grep -qv DIFFERENT"
+
+    # --coalescenceLimit.  Up to the limit's child, the paralogs come from each genome's
+    # own copies; above the lowest common ancestor's parent they are carried back down
+    # through canonical copies, which halRandGen sets arbitrarily (see --noDupes above).
+    # So: with the limit at the common ancestor or its parent, as halLiftover; at the
+    # root, more than without a limit, within what every copy would give, and the
+    # agreement with halLiftover reported.
+    ancestors() { local g=$1; while [ -n "$g" ]; do echo "$g"; g=$("$BIN/hal" stats "$A" --parent "$g" 2>/dev/null); done; }
+    root=$("$BIN/hal" stats "$A" --root)
+    nl=0; nlAgree=0; nlRoot=0
+    for src in "${genomes[@]:1:4}"; do
+        "$BIN/halStats" --sequenceStats "$src" "$H" | awk -F', ' 'NR>1 && $2>0 {print $1"\t"$2}' >"$TMP/seqs"
+        awk 'BEGIN{srand(13)} {n[NR]=$1; l[NR]=$2} END{for (i=0;i<30;i++){k=1+int(rand()*NR); w=1+int(rand()*3000); s=int(rand()*l[k]); if(s+w>l[k]) w=l[k]-s; if(w<1) continue;
+            printf "%s\t%d\t%d\tr%d\t0\t%s\n", n[k], s, s+w, i, substr("+-", 1+int(rand()*2), 1)}}' "$TMP/seqs" >"$TMP/c6.bed"
+        for tgt in "${genomes[@]}"; do
+            [ "$src" = "$tgt" ] && continue
+            mrca=$(grep -Fxf <(ancestors "$src") <(ancestors "$tgt") | head -1)
+            [ "$mrca" = "$root" ] && continue
+            above=$("$BIN/hal" stats "$A" --parent "$mrca")
+            for lim in "$mrca" "$above"; do
+                "$BIN/halLiftover" "$H" "$src" "$TMP/c6.bed" "$tgt" "$TMP/hal.bed" --coalescenceLimit "$lim" 2>/dev/null
+                "$BIN/hal" liftover "$A" "$src" "$TMP/c6.bed" "$tgt" "$TMP/f3.bed" --coalescenceLimit "$lim" 2>/dev/null
+                nl=$((nl + 1))
+                [ "$(python3 "$TMP/cmp.py" same "$TMP/hal.bed" "$TMP/f3.bed")" = DIFFERENT ] &&
+                    { echo "  FAIL $src -> $tgt --coalescenceLimit $lim: different aligned bases"; fails=$((fails + 1)); }
+            done
+            "$BIN/hal" liftover "$A" "$src" "$TMP/c6.bed" "$tgt" "$TMP/f3.bed" 2>/dev/null
+            "$BIN/hal" liftover "$A" "$src" "$TMP/c6.bed" "$tgt" "$TMP/f3r.bed" --coalescenceLimit "$root" 2>/dev/null
+            "$BIN/halLiftover" "$H" "$src" "$TMP/c6.bed" "$tgt" "$TMP/hal.bed" --coalescenceLimit "$root" 2>/dev/null
+            nlRoot=$((nlRoot + 1))
+            [ "$(python3 "$TMP/cmp.py" same "$TMP/hal.bed" "$TMP/f3r.bed")" != DIFFERENT ] && nlAgree=$((nlAgree + 1))
+            # every copy of every ancestral base: for each genome from the common ancestor
+            # up, lift there, then down with every copy
+            : >"$TMP/all.bed"
+            for g in $(ancestors "$mrca"); do
+                "$BIN/hal" liftover "$A" "$src" "$TMP/c6.bed" "$g" "$TMP/up.bed" 2>/dev/null
+                awk -F'\t' 'BEGIN{OFS="\t"} {print $1, $2, $3}' "$TMP/up.bed" >"$TMP/up3.bed"
+                if [ "$g" = "$tgt" ]; then cp "$TMP/up3.bed" "$TMP/down.bed"
+                else "$BIN/hal" liftover "$A" "$g" "$TMP/up3.bed" "$tgt" "$TMP/down.bed" 2>/dev/null; fi
+                cat "$TMP/down.bed" >>"$TMP/all.bed"
+            done
+            awk -F'\t' 'BEGIN{OFS="\t"} {print $1, $2, $3}' "$TMP/f3r.bed" >"$TMP/f3r3.bed"
+            awk -F'\t' 'BEGIN{OFS="\t"} {print $1, $2, $3}' "$TMP/f3.bed" >"$TMP/f33.bed"
+            if [ "$(python3 "$TMP/cmp.py" within "$TMP/f33.bed" "$TMP/f3r3.bed")" != ok ] ||
+               [ "$(python3 "$TMP/cmp.py" setwithin "$TMP/f3r3.bed" "$TMP/all.bed")" != ok ]; then
+                echo "  FAIL $src -> $tgt --coalescenceLimit $root: not between no limit and every copy"; fails=$((fails + 1))
+            fi
+        done
+    done
+    echo "  ok   --coalescenceLimit at the common ancestor or its parent as halLiftover, $nl runs"
+    echo "  ok   --coalescenceLimit at the root between no limit and every copy, $nlRoot runs ($nlAgree agree with halLiftover's pointers)"
+    leaf=$("$BIN/hal" stats "$A" | sed -n '/^GenomeName/,$p' | awk -F', ' '$2==0 {print $1; exit}')
+    refuses "--coalescenceLimit below the common ancestor" "$BIN/hal" liftover "$A" "$leaf" "$TMP/c6.bed" "$root" "$TMP/x.bed" --coalescenceLimit "$leaf"
+    check "--coalescenceLimit ignored with --noDupes, as halLiftover" \
+        "$BIN/hal" liftover "$A" "$leaf" "$TMP/c6.bed" "$root" "$TMP/x.bed" --coalescenceLimit "$leaf" --noDupes
 fi
 
 echo "hal maf against hal2maf:"
@@ -1610,13 +1722,14 @@ int run(char **argv) {
         return aln->root() == aln->genomes()[0] && aln->genome("no such genome") == nullptr ? 0 : 1;
     }
     const Genome *src = aln->genome(argv[3]), *tgt = aln->genome(argv[4]);
-    if (what == "lift") {      /* BED on stdin, one interval per line, lifted: BED3 of the pieces */
+    if (what == "lift") {      /* BED on stdin, one interval per line, lifted: BED3 of the pieces (argv[6]: a coalescence limit) */
         Lifter lifter(aln);
         std::vector<LiftPiece> pieces;
+        const Genome *limit = argv[6] ? aln->genome(argv[6]) : nullptr;
         char name[1024];
         long long s, e;
         while (scanf("%1023s %lld %lld%*[^\n]", name, &s, &e) == 3) {
-            lifter.lift(src, (uint32_t)src->findSequence(name), s, e, tgt, strcmp(argv[5], "1") == 0, pieces);
+            lifter.lift(src, (uint32_t)src->findSequence(name), s, e, tgt, strcmp(argv[5], "1") == 0, pieces, limit);
             for (const LiftPiece &p : pieces)
                 printf("%s\t%lld\t%lld\n", tgt->sequenceName(p.tgtSeq).c_str(), (long long)p.tgtStart, (long long)(p.tgtStart + p.length));
         }
@@ -1750,6 +1863,22 @@ for src in "${genomes[@]:1:3}"; do
     done
 done
 check "Lifter: the bases hal liftover gives, $nl source/target/copy-rule runs" test $bad -eq 0
+root=$("$BIN/hal" stats "$A" --root)
+nl=0; bad=0
+for src in "${genomes[@]:1:3}"; do
+    "$BIN/hal" stats "$A" --chromSizes "$src" | awk 'BEGIN{srand(5)} $2>100 {for (i=0;i<5;i++){s=int(rand()*($2-100)); printf "%s\t%d\t%d\n", $1, s, s+1+int(rand()*99)}}' >"$TMP/api.bed"
+    for tgt in "${genomes[@]}"; do
+        [ "$src" = "$tgt" ] && continue
+        "$TMP/api" "$A" lift "$src" "$tgt" 1 "$root" <"$TMP/api.bed" >"$TMP/api.out"
+        "$BIN/hal" liftover "$A" "$src" "$TMP/api.bed" "$tgt" "$TMP/api.ref" --coalescenceLimit "$root" 2>/dev/null
+        nl=$((nl + 1)); [ "$(python3 "$TMP/bases.py" "$TMP/api.out" "$TMP/api.ref")" = same ] || bad=$((bad + 1))
+    done
+done
+check "Lifter with a coalescence limit: the bases hal liftover gives, $nl runs" test $bad -eq 0
+"$BIN/hal" stats "$A" --chromSizes "${genomes[1]}" | awk '{print $1"\t0\t10"}' >"$TMP/api1.bed"
+check "Lifter takes the root as a coalescence limit" "$TMP/api" "$A" lift "${genomes[1]}" "$root" 1 "$root" <"$TMP/api1.bed"
+refuses "Lifter refuses a coalescence limit below the common ancestor" \
+    "$TMP/api" "$A" lift "${genomes[1]}" "$root" 1 "${genomes[1]}" <"$TMP/api1.bed"
 leaf=$("$BIN/hal" stats "$A" | sed -n '/^GenomeName/,$p' | awk -F', ' '$2==0 {print $1; exit}')
 seq=$("$BIN/hal" stats "$A" --chromSizes "$leaf" | sort -k2,2nr | head -1 | cut -f1)
 check "ReferenceWalk: as many bases as hal maf --joinGap 0 aligns ($leaf $seq:100-2100)" \

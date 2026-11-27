@@ -105,9 +105,22 @@ void branchByParent(const Genome *child, uint32_t seq, int64_t lo, int64_t hi, b
                     std::vector<lmap_hit> &out);
 void forEachRun(const Genome *child, uint32_t seq, const std::function<void(const lmap_hit &)> &visit);
 
-/* Map [start, end) of sequence srcSeq of src to tgt.  Throws std::runtime_error. */
+/* Map [start, end) of sequence srcSeq of src to tgt.
+ *
+ * coalescenceLimit (with dupes; as halLiftover's): an ancestor of the lowest common
+ * ancestor M of src and tgt, or M itself (nothing changes).  The source also reaches
+ * its paralogs whose lineages meet its own at or below the limit, as HAL finds them:
+ * at M and each genome g above it whose parent is the limit or below it, every copy in
+ * g of the parent bases of the source's ancestral bases there (and those bases with no
+ * parent, as themselves) is carried back down to M through the canonical copy of each
+ * base only, and the union, at M, goes down to tgt with every copy.
+ *
+ * Throws std::runtime_error (also for a limit that is neither M nor above it). */
 void liftInterval(const Genome *src, uint32_t srcSeq, int64_t start, int64_t end, const Genome *tgt, bool dupes,
-                  std::vector<LiftPiece> &out, CursorCache *cursors = nullptr);
+                  std::vector<LiftPiece> &out, CursorCache *cursors = nullptr, const Genome *coalescenceLimit = nullptr);
+/* Throws std::runtime_error unless limit is null, or the lowest common ancestor of src
+ * and tgt, or above it. */
+void checkCoalescenceLimit(const Genome *src, const Genome *tgt, const Genome *limit);
 
 }
 

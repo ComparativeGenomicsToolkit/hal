@@ -199,12 +199,19 @@ Lifter::Lifter(shared_ptr<const Alignment> alignment) : _impl(new Impl(move(alig
 Lifter::~Lifter() {}
 
 void Lifter::lift(const Genome *src, uint32_t srcSeq, int64_t start, int64_t end, const Genome *tgt, bool dupes,
-                  vector<LiftPiece> &out) {
-    const hal3::Genome *s = internal(src), *t = internal(tgt);
+                  vector<LiftPiece> &out, const Genome *coalescenceLimit) {
+    const hal3::Genome *s = internal(src), *t = internal(tgt), *l = coalescenceLimit ? internal(coalescenceLimit) : nullptr;
     if (srcSeq >= (uint64_t)src->numSequences() || start < 0 || end < start || end > src->sequenceLength(srcSeq))
         throw Error(ErrorKind::Argument, "no interval [" + to_string(start) + ", " + to_string(end) + ") of sequence " +
                                              to_string(srcSeq) + " of " + src->name());
-    hal3::liftInterval(s, srcSeq, start, end, t, dupes, _impl->a, &_impl->cursors);
+    if (l && dupes) {
+        try {
+            hal3::checkCoalescenceLimit(s, t, l);
+        } catch (runtime_error &e) {
+            throw Error(ErrorKind::Argument, e.what());
+        }
+    }
+    hal3::liftInterval(s, srcSeq, start, end, t, dupes, _impl->a, &_impl->cursors, l);
     toPublic(_impl->a, out);
 }
 

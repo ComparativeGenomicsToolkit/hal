@@ -33,9 +33,11 @@ class Lifter {
     Lifter &operator=(const Lifter &) = delete;
 
     /* [start, end) of sequence srcSeq of src, lifted to tgt: out replaced with the
-     * aligned pieces */
+     * aligned pieces.  coalescenceLimit (with dupes, as halLiftover's): also the
+     * source's paralogs whose lineages meet at or below this genome, an ancestor of
+     * the lowest common ancestor of src and tgt (or it); null for none. */
     void lift(const Genome *src, uint32_t srcSeq, int64_t start, int64_t end, const Genome *tgt, bool dupes,
-              std::vector<LiftPiece> &out);
+              std::vector<LiftPiece> &out, const Genome *coalescenceLimit = nullptr);
     /* One branch at a time, for callers that walk the tree themselves.  A piece relates
      * a source interval to the genome reached so far.  up: from g to its parent, the
      * parts with no parent to *unmapped (canonicalOnly: also the copies that are not

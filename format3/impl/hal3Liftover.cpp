@@ -228,14 +228,79 @@ void forEachRun(const Genome *child, uint32_t seq, const function<void(const lma
     if (rc != 0) throw runtime_error("cannot read " + child->name() + "'s genome file");
 }
 
+void checkCoalescenceLimit(const Genome *src, const Genome *tgt, const Genome *limit) {
+    if (!limit) return;
+    const Genome *mrca = lowestCommonAncestor(src, tgt);
+    for (const Genome *g = mrca; g; g = g->parent())
+        if (g == limit) return;
+    throw runtime_error("the coalescence limit, " + limit->name() + ", is not " + mrca->name() +
+                        " (the lowest common ancestor of " + src->name() + " and " + tgt->name() + ") or above it");
+}
+
+namespace {
+
+/* Pieces at one genome, each pair of bases once: those on one diagonal (same target
+ * sequence, strand and source-target offset) that overlap are merged. */
+void dedupe(vector<LiftPiece> &v) {
+    auto diag = [](const LiftPiece &p) { return p.reversed ? p.tgtStart + p.srcStart + p.length : p.tgtStart - p.srcStart; };
+    sort(v.begin(), v.end(), [&](const LiftPiece &a, const LiftPiece &b) {
+        if (a.tgtSeq != b.tgtSeq) return a.tgtSeq < b.tgtSeq;
+        if (a.reversed != b.reversed) return b.reversed;
+        int64_t da = diag(a), db = diag(b);
+        if (da != db) return da < db;
+        if (a.srcStart != b.srcStart) return a.srcStart < b.srcStart;
+        return a.length < b.length;
+    });
+    size_t n = 0;
+    for (size_t i = 0; i < v.size(); i++) {
+        if (n > 0) {
+            LiftPiece &p = v[n - 1];
+            const LiftPiece &q = v[i];
+            if (p.tgtSeq == q.tgtSeq && p.reversed == q.reversed && diag(p) == diag(q) && q.srcStart < p.srcStart + p.length) {
+                int64_t d = diag(p), end = max(p.srcStart + p.length, q.srcStart + q.length);
+                p.length = end - p.srcStart;
+                p.tgtStart = p.reversed ? d - p.srcStart - p.length : d + p.srcStart;
+                continue;
+            }
+        }
+        v[n++] = v[i];
+    }
+    v.resize(n);
+}
+
+/* HAL's mapRecursiveParalogies: cur, at mrca, gains the paralogs that coalesce with it
+ * at or below limit (see liftInterval). */
+void addParalogs(const Genome *mrca, const Genome *limit, vector<LiftPiece> &cur, CursorCache &cursors) {
+    vector<const Genome *> path;   /* mrca and the genomes above it, up to the limit's child */
+    for (const Genome *g = mrca; g != limit; g = g->parent()) path.push_back(g);
+    vector<LiftPiece> result, level = cur, up, unmapped, copies, next;
+    for (size_t i = 0; i < path.size() && !level.empty(); i++) {
+        const Genome *g = path[i];
+        liftUpBranch(g, level, up, &unmapped, cursors);
+        liftDownBranch(g, true, up, copies, cursors);   /* mapSelf: every copy in g, these included */
+        copies.insert(copies.end(), unmapped.begin(), unmapped.end());
+        for (size_t j = i; j-- > 0 && !copies.empty();) {
+            liftDownBranch(path[j], false, copies, next, cursors);
+            copies.swap(next);
+        }
+        result.insert(result.end(), copies.begin(), copies.end());
+        level.swap(up);
+    }
+    dedupe(result);
+    cur.swap(result);
+}
+}
+
 void liftInterval(const Genome *src, uint32_t srcSeq, int64_t start, int64_t end, const Genome *tgt, bool dupes,
-                  vector<LiftPiece> &out, CursorCache *cursors) {
+                  vector<LiftPiece> &out, CursorCache *cursors, const Genome *coalescenceLimit) {
     out.clear();
     unique_ptr<CursorCache> own;
     if (!cursors) {
         own.reset(new CursorCache());
         cursors = own.get();
     }
+    if (!dupes) coalescenceLimit = nullptr;   /* as HAL: the limit is for paralogs */
+    checkCoalescenceLimit(src, tgt, coalescenceLimit);
     if (end <= start) return;
     const Genome *mrca = lowestCommonAncestor(src, tgt);
     vector<LiftPiece> cur{LiftPiece{start, srcSeq, start, end - start, false}}, next;
@@ -243,6 +308,7 @@ void liftInterval(const Genome *src, uint32_t srcSeq, int64_t start, int64_t end
         liftUpBranch(g, cur, next, nullptr, *cursors);
         cur.swap(next);
     }
+    if (coalescenceLimit && coalescenceLimit != mrca && !cur.empty()) addParalogs(mrca, coalescenceLimit, cur, *cursors);
     vector<const Genome *> down;
     for (const Genome *g = tgt; g != mrca; g = g->parent()) down.push_back(g);
     for (auto it = down.rbegin(); it != down.rend() && !cur.empty(); ++it) {
