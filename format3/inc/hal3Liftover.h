@@ -105,6 +105,14 @@ void branchByParent(const Genome *child, uint32_t seq, int64_t lo, int64_t hi, b
                     std::vector<lmap_hit> &out);
 void forEachRun(const Genome *child, uint32_t seq, const std::function<void(const lmap_hit &)> &visit);
 
+/* The runs of a branch (hits: a the child, b its parent), reduced to the canonical copy
+ * of each parent base -- the copy with the smallest child genome coordinate, child
+ * sequence m starting at childStart[m] -- each cut to where it is canonical: what
+ * branchByParent gives with dupes off, for a whole branch at once.  runs is replaced, in
+ * child order (sequence, then position), with the pieces of one run that stay adjacent
+ * joined again. */
+void keepCanonical(std::vector<lmap_hit> &runs, const std::vector<int64_t> &childStart);
+
 /* Map [start, end) of sequence srcSeq of src to tgt.
  *
  * coalescenceLimit (with dupes; as halLiftover's): an ancestor of the lowest common

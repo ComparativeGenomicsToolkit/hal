@@ -216,6 +216,96 @@ void branchByParent(const Genome *child, uint32_t seq, int64_t lo, int64_t hi, b
     });
 }
 
+void keepCanonical(vector<lmap_hit> &runs, const vector<int64_t> &childStart) {
+    auto childCoord = [&](const lmap_hit &h, int64_t p) {
+        int64_t off = p - h.b;
+        return childStart[h.a_member] + (h.strand ? h.a + h.len - 1 - off : h.a + off);
+    };
+    sort(runs.begin(), runs.end(), [](const lmap_hit &x, const lmap_hit &y) {
+        return x.b_member != y.b_member ? x.b_member < y.b_member : x.b < y.b;
+    });
+    vector<lmap_hit> out;
+    out.reserve(runs.size());
+    vector<size_t> active;
+    vector<int64_t> cuts;
+    auto keep = [&](const lmap_hit &h, int64_t lo, int64_t hi) {
+        lmap_hit c;
+        if (lmap_hit_clip(&h, 1, lo, hi, &c)) out.push_back(c);
+    };
+    for (size_t i = 0, j; i < runs.size(); i = j) {
+        /* a cluster: runs connected by overlap on the parent */
+        int64_t end = runs[i].b + runs[i].len;
+        for (j = i + 1; j < runs.size() && runs[j].b_member == runs[i].b_member && runs[j].b < end; j++)
+            end = max(end, runs[j].b + runs[j].len);
+        if (j == i + 1) {
+            out.push_back(runs[i]);
+            continue;
+        }
+        /* elementary intervals between run ends, each with the runs covering it; in
+         * one, the copies' child coordinates are lines of slope +-1, so one that is the
+         * least at both ends is the least throughout (selectCanonical's rule) */
+        cuts.clear();
+        for (size_t k = i; k < j; k++) {
+            cuts.push_back(runs[k].b);
+            cuts.push_back(runs[k].b + runs[k].len);
+        }
+        sort(cuts.begin(), cuts.end());
+        cuts.erase(unique(cuts.begin(), cuts.end()), cuts.end());
+        active.clear();
+        size_t next = i;
+        for (size_t c = 0; c + 1 < cuts.size(); c++) {
+            int64_t lo = cuts[c], hi = cuts[c + 1];
+            active.erase(remove_if(active.begin(), active.end(), [&](size_t k) { return runs[k].b + runs[k].len <= lo; }),
+                         active.end());
+            for (; next < j && runs[next].b <= lo; next++) active.push_back(next);
+            if (active.empty()) continue;
+            auto best = [&](int64_t p) {
+                size_t bk = active[0];
+                int64_t bv = childCoord(runs[bk], p);
+                for (size_t k : active) {
+                    int64_t v = childCoord(runs[k], p);
+                    if (v < bv) {
+                        bk = k;
+                        bv = v;
+                    }
+                }
+                return bk;
+            };
+            function<void(int64_t, int64_t)> resolve = [&](int64_t l, int64_t h) {
+                size_t k0 = best(l), k1 = best(h - 1);
+                if (k0 == k1) {
+                    keep(runs[k0], l, h);
+                    return;
+                }
+                int64_t mid = l + (h - l) / 2;
+                resolve(l, mid);
+                resolve(mid, h);
+            };
+            resolve(lo, hi);
+        }
+    }
+    sort(out.begin(), out.end(), [](const lmap_hit &x, const lmap_hit &y) {
+        return x.a_member != y.a_member ? x.a_member < y.a_member : x.a < y.a;
+    });
+    /* join the pieces of a run that stayed adjacent */
+    size_t n = 0;
+    for (size_t k = 0; k < out.size(); k++) {
+        if (n > 0) {
+            lmap_hit &p = out[n - 1];
+            const lmap_hit &q = out[k];
+            if (p.a_member == q.a_member && p.b_member == q.b_member && p.strand == q.strand && p.a + p.len == q.a &&
+                (q.strand ? q.b + q.len == p.b : p.b + p.len == q.b)) {
+                if (q.strand) p.b = q.b;
+                p.len += q.len;
+                continue;
+            }
+        }
+        out[n++] = out[k];
+    }
+    out.resize(n);
+    runs.swap(out);
+}
+
 void forEachRun(const Genome *child, uint32_t seq, const function<void(const lmap_hit &)> &visit) {
     unique_ptr<lmap_cursor, void (*)(lmap_cursor *)> c(lmap_cursor_open(child->hgn(), 0, seq, nullptr, 0, 0), lmap_cursor_close);
     if (!c) throw runtime_error("cannot read " + child->name() + "'s genome file");

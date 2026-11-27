@@ -2,6 +2,7 @@
  * HAL format 3: changing an alignment's genomes.  See hal3Update.h.
  */
 #include "hal3Update.h"
+#include "hal3Liftover.h"
 #include "hal3Likelihood.h"
 #include "liftmap.h"
 #include "twobit64.h"
@@ -62,9 +63,22 @@ bool fits(lmap_file *f, const string &name, const string &parent) {
     return parent.empty() ? !branch : true;
 }
 
+typedef map<string, pair<bool, string>> MetaEdits;   /* hal.meta.KEY: set, or (false) removed */
+
+/* Would the edits change genome file f's metadata? */
+bool changesMeta(lmap_file *f, const MetaEdits &edits) {
+    for (auto &kv : edits) {
+        const char *v = lmap_meta_get(f, ("hal.meta." + kv.first).c_str());
+        if (kv.second.first ? !v || kv.second.second != v : v != nullptr) return true;
+    }
+    return false;
+}
+
 /* A copy of genome file src for genome `name` with parent `parent`: the names in its
- * metadata changed, and for the root ("" parent) its branch dropped. */
-void rewriteHgn(lmap_file *src, const string &name, const string &parent, const string &out) {
+ * metadata changed, and for the root ("" parent) its branch dropped.  runs: the branch's
+ * runs instead of src's, in child order.  edits: changes to its hal.meta.* keys. */
+void rewriteHgn(lmap_file *src, const string &name, const string &parent, const string &out,
+                const vector<lmap_hit> *runs = nullptr, const MetaEdits *edits = nullptr) {
     lmap_builder *b = lmap_builder_open(out.c_str(), HGN_PROFILE, 0, nullptr);
     if (!b) throw runtime_error("cannot write " + out);
     auto ok = [&](int rc) {
@@ -82,8 +96,12 @@ void rewriteHgn(lmap_file *src, const string &name, const string &parent, const 
         if (lmap_meta_at(src, i, &k, &v) != 0) continue;
         string key = k;
         if (key == "hal.genome" || key == "hal.parent" || key == "axis.a" || key == "axis.b") continue;
+        if (edits && key.compare(0, 9, "hal.meta.") == 0 && edits->count(key.substr(9))) continue;
         ok(lmap_builder_set_meta(b, k, v));
     }
+    if (edits)
+        for (auto &kv : *edits)
+            if (kv.second.first) ok(lmap_builder_set_meta(b, ("hal.meta." + kv.first).c_str(), kv.second.second.c_str()));
     ok(lmap_builder_set_meta(b, "axis.a", ("genome " + name).c_str()));
     ok(lmap_builder_set_meta(b, "hal.genome", name.c_str()));
     if (!parent.empty()) {
@@ -99,7 +117,9 @@ void rewriteHgn(lmap_file *src, const string &name, const string &parent, const 
             const lmap_member *m = lmap_member_at(src, 1, i);
             ok(lmap_builder_add_member(b, 1, m->name, m->length));
         }
-        for (uint32_t i = 0; i < lmap_n_members(src, 0); i++) {
+        if (runs)
+            for (const lmap_hit &h : *runs) ok(lmap_builder_add_run(b, h.a_member, h.b_member, h.a, h.b, h.len, h.strand));
+        for (uint32_t i = 0; !runs && i < lmap_n_members(src, 0); i++) {
             lmap_cursor *c = lmap_cursor_open(src, 0, i, nullptr, 0, 0);
             if (!c) ok(-1);
             lmap_hit h;
@@ -115,6 +135,36 @@ void rewriteHgn(lmap_file *src, const string &name, const string &parent, const 
     }
     lmap_build_stats st;
     if (lmap_builder_close(b, &st) != 0) throw runtime_error(out + ": " + st.error);
+}
+
+/* The runs of genome file f's branch, only the canonical copy of each parent base (see
+ * Update::removeDupes); what was dropped goes to the log. */
+vector<lmap_hit> canonicalRuns(lmap_file *f, const string &genome, vector<string> &log) {
+    vector<lmap_hit> runs;
+    vector<int64_t> starts;
+    int64_t at = 0, before = 0, after = 0;
+    for (uint32_t i = 0; i < lmap_n_members(f, 0); i++) {
+        starts.push_back(at);
+        int64_t len = (int64_t)lmap_member_at(f, 0, i)->length;
+        at += len;
+        unique_ptr<lmap_cursor, void (*)(lmap_cursor *)> c(lmap_cursor_open(f, 0, i, nullptr, 0, 0), lmap_cursor_close);
+        if (!c) throw runtime_error("cannot read the genome file of " + genome);
+        lmap_hit h;
+        int rc = lmap_cursor_seek(c.get(), 0, len);
+        while (rc == 0 && (rc = lmap_cursor_next(c.get(), &h)) == 1) {
+            rc = 0;
+            runs.push_back(h);
+            before += h.len;
+        }
+        if (rc != 0) throw runtime_error("cannot read the genome file of " + genome);
+    }
+    size_t nBefore = runs.size();
+    keepCanonical(runs, starts);
+    for (const lmap_hit &h : runs) after += h.len;
+    log.push_back("kept the canonical copy of each parent base in " + genome + ": " + to_string(before - after) + " of " +
+                  to_string(before) + " aligned bases now unaligned (" + to_string(nBefore) + " runs, now " +
+                  to_string(runs.size()) + ")");
+    return runs;
 }
 
 /* A scratch directory beside path, removed with its contents. */
@@ -150,6 +200,7 @@ bool Update::sourceExists(const Source &s) { return s.store ? s.store->has(s.mem
 Update::Update(const string &path) : _path(path) {
     _in = Store::open(path);
     _manifest = Manifest::parse(_in->read(MANIFEST_NAME), path);
+    _meta = _manifest.meta;
     for (const GenomeEntry &e : _manifest.genomes) {
         Node n;
         n.name = e.name;
@@ -321,6 +372,10 @@ void Update::replace(const string &donorPath, const vector<string> &genomes) {
             throw runtime_error("--replace: " + g + " is the root of " + donorPath + ", so its file has no branch to put it below " +
                                 n.parent);
         changedBelow(g);   /* its likelihoods come from the donor's subtree now */
+        if (n.removeDupes) _log.push_back("--removeDupes does not apply to the replacement of " + g);
+        if (!n.meta.empty()) _log.push_back("metadata set for " + g + " before it was replaced does not apply");
+        n.removeDupes = false;
+        n.meta.clear();
         n.hgn = Source{d, e->hgnPath};
         n.dna = Source{d, e->dnaPath};
         for (auto &kv : n.members)
@@ -358,6 +413,46 @@ void Update::rename(const string &from, const string &to) {
     if (_changedBelow.erase(from)) _changedBelow.insert(to);
     _treeChanged = true;
     _log.push_back("renamed " + from + " to " + to);
+}
+
+void Update::removeDupes(const string &genome) {
+    Node &n = need(genome);
+    if (n.parent.empty()) throw runtime_error("--removeDupes: " + genome + " is the root");
+    n.removeDupes = true;
+    changedBelow(n.parent);
+    _branchesChanged = true;
+    _log.push_back("only the canonical copy of each parent base will stay aligned in " + genome);
+}
+
+void Update::setMeta(const string &key, const string &value) {
+    if (key.empty()) throw runtime_error("--meta: an empty key");
+    _meta[key] = value;
+    _log.push_back("set the metadata " + key);
+}
+
+void Update::unsetMeta(const string &key) {
+    if (!_meta.erase(key)) throw runtime_error("--unsetMeta: the alignment has no metadata " + key);
+    _log.push_back("removed the metadata " + key);
+}
+
+void Update::setGenomeMeta(const string &genome, const string &key, const string &value) {
+    if (key.empty()) throw runtime_error("--genomeMeta: an empty key");
+    need(genome).meta[key] = {true, value};
+    _log.push_back("set the metadata " + key + " of " + genome);
+}
+
+void Update::unsetGenomeMeta(const string &genome, const string &key) {
+    Node &n = need(genome);
+    auto it = n.meta.find(key);
+    bool has = it != n.meta.end() ? it->second.first : false;
+    if (it == n.meta.end()) {
+        LmapGuard f;
+        f.f = openHgn(*n.hgn.store, n.hgn.member);
+        has = lmap_meta_get(f.f, ("hal.meta." + key).c_str()) != nullptr;
+    }
+    if (!has) throw runtime_error("--unsetGenomeMeta: " + genome + " has no metadata " + key);
+    n.meta[key] = {false, ""};
+    _log.push_back("removed the metadata " + key + " of " + genome);
 }
 
 void Update::setBranchLength(const string &genome, double length) {
@@ -534,7 +629,7 @@ void Update::staleNotes() {
 Manifest Update::finalManifest() const {
     Manifest m;
     m.newick = _treeChanged ? newick() : _manifest.newick;
-    m.meta = _manifest.meta;
+    m.meta = _meta;
     for (const string &g : preorder()) {
         const Node &n = _nodes.at(g);
         GenomeEntry e;
@@ -592,11 +687,13 @@ void Update::write(const string &out, bool directory) {
         e.length = 0;
         for (auto &s : t) e.length += (uint64_t)s.second;
         lmap_io *io;
-        if (fits(f.f, e.name, e.parent)) {
+        if (!n.removeDupes && !changesMeta(f.f, n.meta) && fits(f.f, e.name, e.parent)) {
             io = n.hgn.store->openMember(n.hgn.member);
         } else {
             string tmp = scratch.file(genomeFileStem(e.name) + ".hgn");
-            rewriteHgn(f.f, e.name, e.parent, tmp);
+            vector<lmap_hit> runs;
+            if (n.removeDupes && !e.parent.empty()) runs = canonicalRuns(f.f, e.name, _log);
+            rewriteHgn(f.f, e.name, e.parent, tmp, n.removeDupes ? &runs : nullptr, &n.meta);
             io = lmap_io_open_file(tmp.c_str());
             _log.push_back("rewrote the genome file of " + e.name);
         }
@@ -670,7 +767,7 @@ void Update::writeInPlace() {
         e.numSequences = t.size();
         e.length = 0;
         for (auto &s : t) e.length += (uint64_t)s.second;
-        bool fit = fits(f.f, e.name, e.parent);
+        bool fit = !n.removeDupes && !changesMeta(f.f, n.meta) && fits(f.f, e.name, e.parent);
         /* unchanged: the input's own member, under its own name, as it is */
         auto was = before.find(e.hgnPath);
         auto from = before.find(n.hgn.member);
@@ -687,7 +784,9 @@ void Update::writeInPlace() {
                 io = n.hgn.store->openMember(n.hgn.member);
             } else {
                 string tmp = scratch.file(genomeFileStem(e.name) + ".hgn");
-                rewriteHgn(f.f, e.name, e.parent, tmp);
+                vector<lmap_hit> runs;
+                if (n.removeDupes && !e.parent.empty()) runs = canonicalRuns(f.f, e.name, _log);
+                rewriteHgn(f.f, e.name, e.parent, tmp, n.removeDupes ? &runs : nullptr, &n.meta);
                 io = lmap_io_open_file(tmp.c_str());
                 _log.push_back("rewrote the genome file of " + e.name);
             }

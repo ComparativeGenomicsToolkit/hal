@@ -62,6 +62,18 @@ class Update {
     void replace(const std::string &donorPath, const std::vector<std::string> &genomes);
     void rename(const std::string &from, const std::string &to);
     void setBranchLength(const std::string &genome, double length);
+    /* Keep, of the branch above genome, only the canonical copy of each parent base (the
+     * copy with the smallest coordinate in genome): its other copies' bases become
+     * unaligned, as halRemoveDupes does for Minigraph-Cactus's reference.  A stopgap,
+     * for as long as that pipeline needs it.  Not the root. */
+    void removeDupes(const std::string &genome);
+    /* The alignment's metadata (the manifest's): set a key, or remove one it has. */
+    void setMeta(const std::string &key, const std::string &value);
+    void unsetMeta(const std::string &key);
+    /* A genome's metadata (hal.meta.KEY in its genome file, which is then rewritten):
+     * set a key, or remove one it has. */
+    void setGenomeMeta(const std::string &genome, const std::string &key, const std::string &value);
+    void unsetGenomeMeta(const std::string &genome, const std::string &key);
     /* A genome's member of this role (e.g. "lik") from a local file, replacing any it
      * has; or none. */
     void setMember(const std::string &genome, const std::string &role, const std::string &file);
@@ -93,11 +105,14 @@ class Update {
         std::vector<std::string> children;
         Source hgn, dna;
         std::map<std::string, Source> members;   /* by role */
+        bool removeDupes = false;                /* its branch: canonical copies only */
+        std::map<std::string, std::pair<bool, std::string>> meta;   /* KEY: set to a value, or (false) removed */
     };
     std::string _path;
     std::unique_ptr<Store> _in;
     std::vector<std::unique_ptr<Store>> _donors;
-    Manifest _manifest;             /* the input's, for its metadata and tree text */
+    Manifest _manifest;             /* the input's, for its tree text */
+    std::map<std::string, std::string> _meta;   /* the alignment's metadata */
     std::map<std::string, Node> _nodes;
     std::string _root;
     bool _treeChanged = false;

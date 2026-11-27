@@ -1,6 +1,6 @@
 /*
  * hal update: change an alignment's genomes -- split, join, subset, replace, rename --
- * from alignments that exist (see hal3Update.h).
+ * from alignments that exist, and its metadata (see hal3Update.h).
  */
 #include "hal3Cli.h"
 #include "hal3Update.h"
@@ -17,11 +17,11 @@ static const char *UPDATE_USAGE =
     "usage: hal update [options] <in.hal> <out.hal>\n"
     "       hal update --inPlace [options] <in.hal>\n"
     "Change an alignment's genomes, using alignments that exist: split, join, subset, replace,\n"
-    "rename.  The operations apply in the order given; the result must be a valid alignment\n"
-    "(one root; each genome's file mapping it to its parent's sequences) or nothing is\n"
-    "written.  A genome's file is rewritten only when its name, its parent's name or its\n"
-    "branch changes; the rest are copied untouched.  By default a new alignment is written\n"
-    "and the input left alone.\n"
+    "rename; and set metadata.  The operations apply in the order given; the result must be\n"
+    "a valid alignment (one root; each genome's file mapping it to its parent's sequences)\n"
+    "or nothing is written.  A genome's file is rewritten only when its name, its parent's\n"
+    "name, its branch or its metadata changes; the rest are copied untouched.  By default a\n"
+    "new alignment is written and the input left alone.\n"
     "operations:\n"
     "  --remove G[,G...]      remove genomes.  A genome's children must go too, or be grafted\n"
     "                         or replaced below a parent that stays, in the same update\n"
@@ -35,6 +35,15 @@ static const char *UPDATE_USAGE =
     "                         from alignment DONOR\n"
     "  --rename OLD=NEW       rename a genome\n"
     "  --branchLength G=X     set the length of the branch above G\n"
+    "  --removeDupes G        keep, of the branch above G, only the canonical copy of each\n"
+    "                         parent base (the copy with the smallest coordinate in G); the\n"
+    "                         other copies' bases become unaligned, as halRemoveDupes does\n"
+    "                         for Minigraph-Cactus's reference (so its path is acyclic)\n"
+    "  --meta KEY=VALUE       set the alignment's metadata KEY (halSetMetadata)\n"
+    "  --unsetMeta KEY        remove the alignment's metadata KEY\n"
+    "  --genomeMeta G:KEY=VALUE  set G's metadata KEY (halSetMetadata --genome); G's file\n"
+    "                         is rewritten\n"
+    "  --unsetGenomeMeta G:KEY  remove G's metadata KEY\n"
     "options:\n"
     "  --inPlace              change in.hal itself: for a single file, one crash-safe\n"
     "                         transaction whose cost is the new data, not the file\n"
@@ -56,11 +65,21 @@ pair<string, string> split(const string &s, char sep, const char *what) {
     if (k == string::npos || k == 0 || k + 1 == s.size()) throw CliError(string(what) + " needs A" + sep + "B, not " + s);
     return {s.substr(0, k), s.substr(k + 1)};
 }
+/* at the first sep; B may be empty when emptyB (a metadata value) */
+pair<string, string> splitFirst(const string &s, char sep, const char *what, bool emptyB = false) {
+    size_t k = s.find(sep);
+    if (k == string::npos || k == 0 || (k + 1 == s.size() && !emptyB))
+        throw CliError(string(what) + " needs A" + sep + "B, not " + s);
+    return {s.substr(0, k), s.substr(k + 1)};
+}
 }
 
 int main_update(int argc, char **argv) {
     return runCommand("update", [&]() {
-        enum { REMOVE = 1000, PRUNE, EXTRACT, KEEP, GRAFT, REPLACE, RENAME, BRANCH_LENGTH, IN_PLACE, DIRECTORY, DRY_RUN };
+        enum {
+            REMOVE = 1000, PRUNE, EXTRACT, KEEP, GRAFT, REPLACE, RENAME, BRANCH_LENGTH, REMOVE_DUPES, META, UNSET_META, GENOME_META,
+            UNSET_GENOME_META, IN_PLACE, DIRECTORY, DRY_RUN
+        };
         static const option longOpts[] = {{"remove", required_argument, nullptr, REMOVE},
                                           {"prune", required_argument, nullptr, PRUNE},
                                           {"extract", required_argument, nullptr, EXTRACT},
@@ -69,6 +88,11 @@ int main_update(int argc, char **argv) {
                                           {"replace", required_argument, nullptr, REPLACE},
                                           {"rename", required_argument, nullptr, RENAME},
                                           {"branchLength", required_argument, nullptr, BRANCH_LENGTH},
+                                          {"removeDupes", required_argument, nullptr, REMOVE_DUPES},
+                                          {"meta", required_argument, nullptr, META},
+                                          {"unsetMeta", required_argument, nullptr, UNSET_META},
+                                          {"genomeMeta", required_argument, nullptr, GENOME_META},
+                                          {"unsetGenomeMeta", required_argument, nullptr, UNSET_GENOME_META},
                                           {"inPlace", no_argument, nullptr, IN_PLACE},
                                           {"directory", no_argument, nullptr, DIRECTORY},
                                           {"dryRun", no_argument, nullptr, DRY_RUN},
@@ -84,7 +108,7 @@ int main_update(int argc, char **argv) {
             case DRY_RUN: dryRun = true; break;
             case 'h': cout << UPDATE_USAGE; return 0;
             default:
-                if (c < REMOVE || c > BRANCH_LENGTH) throw CliError("bad option");
+                if (c < REMOVE || c > UNSET_GENOME_META) throw CliError("bad option");
                 ops.push_back({c, optarg});
             }
         }
@@ -114,6 +138,24 @@ int main_update(int argc, char **argv) {
             case BRANCH_LENGTH: {
                 auto gl = split(op.second, '=', "--branchLength");
                 u.setBranchLength(gl.first, parseDouble("branchLength", gl.second.c_str()));
+                break;
+            }
+            case REMOVE_DUPES: u.removeDupes(op.second); break;
+            case META: {
+                auto kv = splitFirst(op.second, '=', "--meta", true);
+                u.setMeta(kv.first, kv.second);
+                break;
+            }
+            case UNSET_META: u.unsetMeta(op.second); break;
+            case GENOME_META: {
+                auto gk = splitFirst(op.second, ':', "--genomeMeta");
+                auto kv = splitFirst(gk.second, '=', "--genomeMeta", true);
+                u.setGenomeMeta(gk.first, kv.first, kv.second);
+                break;
+            }
+            case UNSET_GENOME_META: {
+                auto gk = splitFirst(op.second, ':', "--unsetGenomeMeta");
+                u.unsetGenomeMeta(gk.first, gk.second);
                 break;
             }
             }

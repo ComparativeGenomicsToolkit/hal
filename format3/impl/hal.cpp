@@ -32,7 +32,7 @@ const Command COMMANDS[] = {
     {"pack", "write an alignment as a single file (or compact one)", hal3::main_pack},
     {"unpack", "write an alignment as a directory", hal3::main_unpack},
     {"ls", "list an alignment's members", hal3::main_ls},
-    {"update", "split, join, subset, replace or rename genomes", hal3::main_update},
+    {"update", "split, join, subset, replace or rename genomes; set metadata", hal3::main_update},
     {"merge", "stitch alignments that meet in shared genomes into one", hal3::main_merge},
     {"import-c2h", "a Cactus subproblem (.c2h) as an alignment fragment, for hal merge", hal3::main_import},
     {"likelihoods", "per-base likelihoods of the ancestral genomes, bottom up", hal3::main_likelihoods},

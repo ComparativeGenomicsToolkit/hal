@@ -1533,6 +1533,73 @@ refuses "removing an ancestor but not its children is refused" "$BIN/hal" update
 check "... and writes nothing" test ! -e "$TMP/u.bad.hal"
 refuses "grafting genomes that are already there is refused" "$BIN/hal" update "$P" "$TMP/u.bad.hal" --graft "$TMP/u.sub.hal"
 refuses "replacing a genome with another alignment's root is refused" "$BIN/hal" update "$P" "$TMP/u.bad.hal" --replace "$TMP/u.sub.hal:$mid"
+# --removeDupes: of the branch above a genome with duplications, only the canonical copy
+# of each parent base stays aligned -- exactly the bases liftover --noDupes reaches from
+# the parent's whole sequences on the input; afterwards liftover reaches the same with
+# and without --noDupes; every other genome's files are untouched.  (halRandGen's stored
+# canonical pointers are arbitrary, so halRemoveDupes is no oracle here; it was compared
+# on evolver.)
+cat >"$TMP/posset.py" <<'PYEOF'
+import sys
+def bases(path):
+    s = set()
+    for line in open(path):
+        f = line.split("\t")
+        for p in range(int(f[1]), int(f[2])): s.add((f[0], p))
+    return s
+print("same" if bases(sys.argv[1]) == bases(sys.argv[2]) else "DIFFERENT")
+PYEOF
+dup=""
+for g in "${leaves[@]}"; do
+    p=$("$BIN/hal" stats "$P" --parent "$g")
+    [ -z "$p" ] && continue
+    "$BIN/hal" stats "$P" --bedSequences "$p" | cut -f1-3 >"$TMP/u.pseq.bed"
+    "$BIN/hal" liftover "$P" "$p" "$TMP/u.pseq.bed" "$g" "$TMP/u.all.bed" 2>/dev/null
+    "$BIN/hal" liftover "$P" "$p" "$TMP/u.pseq.bed" "$g" "$TMP/u.canon.bed" --noDupes 2>/dev/null
+    if [ "$(awk '{n+=$3-$2} END{print n+0}' "$TMP/u.all.bed")" != "$(awk '{n+=$3-$2} END{print n+0}' "$TMP/u.canon.bed")" ]; then dup=$g; break; fi
+done
+if [ -z "$dup" ]; then
+    echo "  FAIL no genome with duplications to test --removeDupes on"; fails=$((fails + 1))
+else
+    "$BIN/hal" update "$P" "$TMP/u.rd.hal" --removeDupes "$dup" >/dev/null 2>&1
+    check "--removeDupes $dup: valid" "$BIN/hal" validate "$TMP/u.rd.hal"
+    "$BIN/hal" stats "$TMP/u.rd.hal" --runs "$dup" | cut -f1-3 >"$TMP/u.kept.bed"
+    check "... the bases still aligned are those liftover --noDupes reaches from $p" \
+        sh -c "test \"\$(python3 '$TMP/posset.py' '$TMP/u.kept.bed' '$TMP/u.canon.bed')\" = same"
+    "$BIN/hal" liftover "$TMP/u.rd.hal" "$p" "$TMP/u.pseq.bed" "$dup" "$TMP/u.all2.bed" 2>/dev/null
+    "$BIN/hal" liftover "$TMP/u.rd.hal" "$p" "$TMP/u.pseq.bed" "$dup" "$TMP/u.canon2.bed" --noDupes 2>/dev/null
+    check "... and afterwards liftover from $p reaches them with and without --noDupes" \
+        sh -c "test \"\$(python3 '$TMP/posset.py' '$TMP/u.all2.bed' '$TMP/u.canon.bed')\" = same && test \"\$(python3 '$TMP/posset.py' '$TMP/u.canon2.bed' '$TMP/u.canon.bed')\" = same"
+    rm -rf "$TMP/u1" "$TMP/u2"; "$BIN/hal" unpack "$P" "$TMP/u1" >/dev/null 2>&1; "$BIN/hal" unpack "$TMP/u.rd.hal" "$TMP/u2" >/dev/null 2>&1
+    check "... every other file as it was" diff -r -x manifest -x "$dup.hgn" "$TMP/u1" "$TMP/u2"
+    cp "$P" "$TMP/u.rdip.hal"
+    "$BIN/hal" update --inPlace "$TMP/u.rdip.hal" --removeDupes "$dup" >/dev/null 2>&1
+    rm -rf "$TMP/u1"; "$BIN/hal" unpack "$TMP/u.rdip.hal" "$TMP/u1" >/dev/null 2>&1
+    check "... --inPlace gives what a new file gets" diff -r "$TMP/u1" "$TMP/u2"
+fi
+refuses "--removeDupes of the root is refused" "$BIN/hal" update "$P" "$TMP/u.bad.hal" --removeDupes "$root"
+# metadata, against halSetMetadata on the HAL before conversion
+if [ -x "$BIN/halSetMetadata" ]; then
+    cp "$TMP/r7.hdf5.hal" "$TMP/u.meta.hdf5.hal"
+    "$BIN/halSetMetadata" "$TMP/u.meta.hdf5.hal" aKey "a value" >/dev/null 2>&1
+    "$BIN/halSetMetadata" "$TMP/u.meta.hdf5.hal" gKey "g value" --genome "$l1" >/dev/null 2>&1
+    rm -rf "$TMP/u.meta3"; "$BIN/hal" convert "$TMP/u.meta.hdf5.hal" "$TMP/u.meta3" --directory >/dev/null 2>&1
+    "$BIN/hal" update "$P" "$TMP/u.meta.hal" --meta "aKey=a value" --genomeMeta "$l1:gKey=g value" >/dev/null 2>&1
+    check "--meta and --genomeMeta as halSetMetadata (and --genome) before conversion" \
+        bash -c "'$BIN/hal' validate '$TMP/u.meta.hal' >/dev/null && cmp -s <('$BIN/hal' stats '$TMP/u.meta.hal' --metaData) <('$BIN/hal' stats '$TMP/u.meta3' --metaData) && cmp -s <('$BIN/hal' stats '$TMP/u.meta.hal' --genomeMetaData '$l1') <('$BIN/hal' stats '$TMP/u.meta3' --genomeMetaData '$l1')"
+    rm -rf "$TMP/u1" "$TMP/u2"; "$BIN/hal" unpack "$P" "$TMP/u1" >/dev/null 2>&1; "$BIN/hal" unpack "$TMP/u.meta.hal" "$TMP/u2" >/dev/null 2>&1
+    check "... every other file as it was" diff -r -x manifest -x "$l1.hgn" "$TMP/u1" "$TMP/u2"
+fi
+cp "$P" "$TMP/u.meta2.hal"
+"$BIN/hal" update --inPlace "$TMP/u.meta2.hal" --meta $'tabbed=a\tb\\c' --genomeMeta "$l1:k=v" >/dev/null 2>&1
+"$BIN/hal" stats "$TMP/u.meta2.hal" --metaData >"$TMP/u.meta2.txt" 2>/dev/null
+check "--meta: a value with a tab and a backslash, in place, read back as it was" \
+    sh -c "'$BIN/hal' validate '$TMP/u.meta2.hal' >/dev/null && python3 -c 'import sys; sys.exit(0 if \"tabbed\\ta\\tb\\\\c\" in open(sys.argv[1]).read().split(\"\\n\") else 1)' '$TMP/u.meta2.txt'"
+"$BIN/hal" update --inPlace "$TMP/u.meta2.hal" --unsetMeta tabbed --unsetGenomeMeta "$l1:k" >/dev/null 2>&1
+rm -rf "$TMP/u1" "$TMP/u2"; "$BIN/hal" unpack "$P" "$TMP/u1" >/dev/null 2>&1; "$BIN/hal" unpack "$TMP/u.meta2.hal" "$TMP/u2" >/dev/null 2>&1
+check "--unsetMeta and --unsetGenomeMeta give back the alignment as it was" diff -r "$TMP/u1" "$TMP/u2"
+refuses "--unsetMeta of a key the alignment does not have" "$BIN/hal" update "$P" "$TMP/u.bad.hal" --unsetMeta nosuchkey
+refuses "--unsetGenomeMeta of a key the genome does not have" "$BIN/hal" update "$P" "$TMP/u.bad.hal" --unsetGenomeMeta "$l1:nosuchkey"
 
 echo "ancestral likelihoods:"
 # Independent check: in a hal maf column where every genome has at most one row, the
