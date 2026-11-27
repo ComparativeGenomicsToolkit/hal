@@ -7,6 +7,7 @@
 #include "hal3Alignment.h"
 #include "hal3Cli.h"
 #include "hal3Liftover.h"
+#include "hal3Walk.h"
 
 #include <algorithm>
 #include <cctype>
@@ -46,6 +47,16 @@ static const char *STATS_USAGE =
     "  --genomeMetaData G     G's metadata\n"
     "  --metaData             the alignment's metadata\n"
     "  --assembly             assembly statistics for every genome\n"
+    "  --coverage G           per leaf (and G, if an ancestor): the bases of G whose column\n"
+    "                         (hal maf's) holds at least 1, 2, ... of its bases (hal coverage\n"
+    "                         --columns); genomes in no column with G left out\n"
+    "  --allCoverage          --coverage of every leaf by every leaf: From the covering\n"
+    "                         genome, To the covered\n"
+    "  --percentID G          per genome: of G's columns where G and the genome have one base\n"
+    "                         each (not N), the fraction, and number, with the same base\n"
+    "with --coverage, --allCoverage and --percentID:\n"
+    "  --threads N            count N chunks of the genome at once (default 1); the output\n"
+    "                         is the same\n"
     "  -h, --help\n";
 
 namespace {
@@ -188,6 +199,145 @@ void assembly(const Alignment &aln) {
              << med << ", " << n50 << ", " << l50 << endl;
     }
 }
+
+/* halStats --coverage, through hal coverage --columns: rows for the genomes that share a
+ * column with G, in tree order */
+void coverage(const Alignment &aln, const Genome *ref, int64_t threads) {
+    vector<const Genome *> rows;
+    for (const Genome *g : preorder(aln))
+        if (g->children().empty() || g == ref) rows.push_back(g);
+    CoverageOptions o;
+    o.columns = true;
+    o.threads = threads;
+    CoverageCounts c = countCoverage(aln, ref, rows, o);
+    size_t depth = 0;
+    for (auto &h : c.whole) depth = max(depth, h.second.size());
+    cout << "Genome";
+    for (size_t i = 0; i < depth; i++) cout << ", sitesCovered" << i + 1 << "Times";
+    cout << endl;
+    for (const Genome *g : rows) {
+        const CoverageHist &h = c.whole[g];
+        if (h.empty()) continue;
+        cout << g->name();
+        for (size_t i = 0; i < depth; i++) cout << ", " << (i < h.size() ? h[i] : 0);
+        cout << endl;
+    }
+}
+
+/* halStats --allCoverage: --coverage of each leaf, by the leaves */
+void allCoverage(const Alignment &aln, int64_t threads) {
+    vector<const Genome *> leaves;
+    for (const Genome *g : preorder(aln))
+        if (g->children().empty()) leaves.push_back(g);
+    CoverageOptions o;
+    o.columns = true;
+    o.threads = threads;
+    vector<CoverageCounts> c;
+    size_t depth = 0;
+    for (const Genome *to : leaves) {
+        c.push_back(countCoverage(aln, to, leaves, o));
+        for (auto &h : c.back().whole) depth = max(depth, h.second.size());
+    }
+    cout << "FromGenome, ToGenome";
+    for (size_t i = 0; i < depth; i++) cout << ", sitesCovered" << i + 1 << "Times";
+    cout << endl;
+    for (size_t t = 0; t < leaves.size(); t++)
+        for (const Genome *from : leaves) {
+            const CoverageHist &h = c[t].whole[from];
+            if (h.empty()) continue;
+            cout << from->name() << ", " << leaves[t]->name();
+            for (size_t i = 0; i < depth; i++) cout << ", " << (i < h.size() ? h[i] : 0);
+            cout << endl;
+        }
+}
+
+/* halStats --percentID: in each of G's columns (hal maf's, a column per base of G) where
+ * G's base is not N and G has no other copy, each genome with exactly one base that is
+ * not N counts a site, and an identity if its base is G's (case aside). */
+void percentID(const Alignment &aln, const Genome *ref, int64_t threads) {
+    WalkOptions wo;
+    { TreeWalk check(aln, ref, wo); }
+    const vector<const Genome *> genomes = preorder(aln);
+    map<const Genome *, size_t> index;
+    for (size_t i = 0; i < genomes.size(); i++) index[genomes[i]] = i;
+    vector<RefInterval> whole;
+    for (uint32_t s = 0; s < ref->numSequences(); s++) whole.push_back(RefInterval{s, 0, ref->sequenceLength(s)});
+    const vector<RefInterval> chunks = chunkIntervals(whole, (int64_t)1 << 20);
+    struct Counts {
+        vector<uint64_t> id, sites;
+        vector<char> seen;
+    };
+    Counts total{vector<uint64_t>(genomes.size()), vector<uint64_t>(genomes.size()), vector<char>(genomes.size())};
+    orderedParallel<Counts>(
+        chunks.size(), (int)threads,
+        [&](size_t k) {
+            const uint32_t si = chunks[k].seq;
+            const int64_t cs = chunks[k].start, n = chunks[k].end - cs;
+            Counts part{vector<uint64_t>(genomes.size()), vector<uint64_t>(genomes.size()), vector<char>(genomes.size())};
+            TreeWalk walk(aln, ref, wo);
+            DnaReader dna(aln);
+            PieceMap pieces;
+            walk.lift(si, {{cs, cs + n}}, pieces);
+            string r, t;
+            dna.fetch(ref, si, cs, cs + n, r, true);
+            /* per position of the chunk: the genome's bases there that are not N (at most
+             * 2 counted) and whether one is r's, where r is not N */
+            vector<uint8_t> cnt((size_t)n), same((size_t)n), refCnt, refSame;
+            auto countBases = [&](const Genome *g) {
+                fill_n(cnt.begin(), n, 0);
+                fill_n(same.begin(), n, 0);
+                if (g == ref)
+                    for (int64_t i = 0; i < n; i++) cnt[(size_t)i] = same[(size_t)i] = r[(size_t)i] != 'N';
+                auto it = pieces.find(g);
+                if (it == pieces.end()) return;
+                for (const LiftPiece &p : it->second) {
+                    dna.fetch(g, p.tgtSeq, p.tgtStart, p.tgtStart + p.length, t, true);
+                    if (p.reversed) reverseComplement(t);
+                    for (int64_t j = 0; j < p.length; j++) {
+                        size_t i = (size_t)(p.srcStart - cs + j);
+                        char b = t[(size_t)j];
+                        if (b == 'N' || r[i] == 'N') continue;
+                        if (cnt[i] < 2) cnt[i]++;
+                        if (b == r[i]) same[i] = 1;
+                    }
+                }
+            };
+            countBases(ref);   /* G's own base, and its other copies */
+            refCnt = cnt;
+            refSame = same;
+            for (const Genome *g : genomes) {
+                if (g != ref) {
+                    countBases(g);
+                } else {
+                    cnt = refCnt;
+                    same = refSame;
+                }
+                const size_t gi = index[g];
+                for (int64_t i = 0; i < n; i++) {
+                    if (refCnt[(size_t)i] != 1 || !cnt[(size_t)i]) continue;   /* r is N, or G has two copies, or g none */
+                    part.seen[gi] = 1;
+                    if (cnt[(size_t)i] == 1) {
+                        part.sites[gi]++;
+                        part.id[gi] += same[(size_t)i];
+                    }
+                }
+                dna.recycle();
+            }
+            return part;
+        },
+        [&](size_t, Counts &part) {
+            for (size_t i = 0; i < genomes.size(); i++) {
+                total.id[i] += part.id[i];
+                total.sites[i] += part.sites[i];
+                total.seen[i] |= part.seen[i];
+            }
+        });
+    cout << "Genome, % ID, numID, numSites" << endl;
+    for (size_t i = 0; i < genomes.size(); i++)
+        if (total.seen[i])
+            cout << genomes[i]->name() << ", " << (double)total.id[i] / total.sites[i] << ", " << total.id[i] << ", " << total.sites[i]
+                 << endl;
+}
 }
 
 int main_stats(int argc, char **argv) {
@@ -195,7 +345,7 @@ int main_stats(int argc, char **argv) {
         enum {
             GENOMES = 1000, TREE, ROOT, CHILDREN, PARENT, BRANCH_LENGTH, BRANCHES, SPAN, SPAN_ROOT, SEQUENCES, SEQUENCE_STATS,
             CHROM_SIZES, BED_SEQUENCES, RUNS, BASE_COMP, GENOME_META, META, ASSEMBLY, NUM_SEGMENTS, TOP_SEGMENTS,
-            BOTTOM_SEGMENTS, PERCENT_ID, COVERAGE, ALL_COVERAGE
+            BOTTOM_SEGMENTS, PERCENT_ID, COVERAGE, ALL_COVERAGE, THREADS
         };
         static const option longOpts[] = {{"genomes", no_argument, nullptr, GENOMES},
                                           {"tree", no_argument, nullptr, TREE},
@@ -221,9 +371,11 @@ int main_stats(int argc, char **argv) {
                                           {"percentID", required_argument, nullptr, PERCENT_ID},
                                           {"coverage", required_argument, nullptr, COVERAGE},
                                           {"allCoverage", no_argument, nullptr, ALL_COVERAGE},
+                                          {"threads", required_argument, nullptr, THREADS},
                                           {"help", no_argument, nullptr, 'h'},
                                           {nullptr, 0, nullptr, 0}};
         int what = 0, c;
+        int64_t threads = 1;
         string arg;
         while ((c = getopt_long(argc, argv, "h", longOpts, nullptr)) != -1) {
             if (c == 'h') {
@@ -233,8 +385,11 @@ int main_stats(int argc, char **argv) {
             if (c < GENOMES) throw CliError("bad option");
             if (c == NUM_SEGMENTS || c == TOP_SEGMENTS || c == BOTTOM_SEGMENTS)
                 throw CliError("format 3 has no segments: see --runs, and the runs in the summary and --sequenceStats");
-            if (c == PERCENT_ID || c == COVERAGE || c == ALL_COVERAGE)
-                throw CliError("--percentID and --coverage are not implemented for format 3 yet");
+            if (c == THREADS) {
+                threads = parseInt("threads", optarg);
+                if (threads < 1) throw CliError("--threads must be positive");
+                continue;
+            }
             if (what) throw CliError("the options are exclusive: give at most one");
             what = c;
             if (optarg) arg = optarg;
@@ -243,6 +398,9 @@ int main_stats(int argc, char **argv) {
         Alignment aln(argv[optind]);
         switch (what) {
         case 0: summary(aln); break;
+        case COVERAGE: coverage(aln, need(aln, arg), threads); break;
+        case ALL_COVERAGE: allCoverage(aln, threads); break;
+        case PERCENT_ID: percentID(aln, need(aln, arg), threads); break;
         case GENOMES: {
             vector<const Genome *> gs = preorder(aln);
             for (size_t i = 0; i < gs.size(); i++) cout << gs[i]->name() << (i + 1 < gs.size() ? " " : "");

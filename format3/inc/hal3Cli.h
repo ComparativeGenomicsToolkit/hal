@@ -10,10 +10,15 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace hal3 {
+
+class Alignment;
+class Genome;
 
 /* A command-line mistake: reported with a pointer to --help, exit status 1. */
 struct CliError : public std::runtime_error {
@@ -26,6 +31,29 @@ double parseDouble(const char *option, const char *value);
 
 /* Run a command: exceptions become "hal <command>: message" on stderr and status 1. */
 int runCommand(const char *command, const std::function<int()> &body);
+
+/* hal coverage's counts, which hal stats --coverage and --allCoverage share: for each
+ * genome of rows, h[k] = the reference bases it covers at least k+1 times.  A reference
+ * base is covered by the bases of a genome that liftover to it gives -- paralogs
+ * included, through the common ancestor, as halCoverage -- or with columns by those in
+ * the base's whole column (hal maf's), as halStats --coverage; the reference covers
+ * each of its bases once itself, and again for each other copy.  Exact over every base
+ * of the reference (or of refSequence), or numSamples positions drawn as halCoverage
+ * draws them.  The same for any number of threads.  Throws std::runtime_error. */
+struct CoverageOptions {
+    bool columns = false;
+    int64_t numSamples = 0, seed = 0, threads = 1, chunk = 2000000;
+    std::string refSequence;    /* "" for every sequence */
+    bool bySequence = false;    /* also the counts of each sequence */
+};
+typedef std::vector<uint64_t> CoverageHist;
+struct CoverageCounts {
+    std::map<const Genome *, CoverageHist> whole;
+    std::map<uint32_t, std::map<const Genome *, CoverageHist>> bySequence;
+    std::vector<uint32_t> sequences;   /* the reference's, counted */
+};
+CoverageCounts countCoverage(const Alignment &alignment, const Genome *ref, const std::vector<const Genome *> &rows,
+                             const CoverageOptions &opts);
 
 /* The commands. */
 int main_convert(int argc, char **argv);

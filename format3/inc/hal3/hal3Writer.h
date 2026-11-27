@@ -147,6 +147,9 @@ struct ValidateOptions {
     bool checksums = true;               /* every file's CRC-32 against the manifest */
     bool deep = true;                    /* liftmap's full check of every .hgn, .2bit and
                                           * likelihood chunk; else the tables only */
+    std::vector<std::string> genomes;    /* only these genomes' files (and their parents'
+                                          * and children's tables against theirs); no
+                                          * check for stray members; empty: all */
 };
 
 /* Every problem with the alignment at path (a pack, directory or manifest), empty when

@@ -13,6 +13,7 @@
 #include "hal3Alignment.h"
 #include "hal3Cli.h"
 #include "hal3Liftover.h"
+#include "hal3TextOut.h"
 #include "hal3Universal.h"
 #include "hal3Walk.h"
 
@@ -53,8 +54,10 @@ static const char *WIG_USAGE =
     "its own stretch of each axis sequence, apart from the others'.  Several genomes\n"
     "(comma-separated) are projected at once, the axis built once: out is then a directory\n"
     "(made if missing) holding GENOME.wig for each.  For one genome, out is a file, - for\n"
-    "stdout, or an existing directory.  Sequences are named as the genome's\n"
-    "(--ucscSequenceNames: genome.sequence).  The output is the same for any --threads.\n"
+    "stdout, or an existing directory.  A file named .gz is BGZF-compressed (read by gzip,\n"
+    "indexed by tabix); --bgzip compresses any output, a directory's as GENOME.wig.gz.\n"
+    "Sequences are named as the genome's (--ucscSequenceNames: genome.sequence).  The\n"
+    "output is the same for any --threads.\n"
     "Memory: the branches lifted through (the .hgn files of the targets and the ancestors,\n"
     "read whole first), the axis and the mapping while the bases are mapped (together tens\n"
     "of GB for hundreds of genomes), then the branches, 24 bytes per piece of the mapping\n"
@@ -68,6 +71,7 @@ static const char *WIG_USAGE =
     "  --decimals N         digits after the point (default 3, as phyloP)\n"
     "  --ucscSequenceNames  name sequences genome.sequence\n"
     "  --axisSizes FILE     also write each axis sequence's columns, as chrom.sizes\n"
+    "  --bgzip              BGZF output, whatever the name (e.g. to stdout)\n"
     "  --threads N          threads for every step (default 1)\n"
     "  -h, --help\n";
 
@@ -339,11 +343,11 @@ bool isDirectory(const string &path) {
 
 int main_wig(int argc, char **argv) {
     return runCommand("wig", [&]() {
-        bool dupes = true, leafInsertions = false, ucsc = false;
+        bool dupes = true, leafInsertions = false, ucsc = false, bgzip = false;
         string rootGenome, axisSizes;
         vector<string> exclude;
         int64_t decimals = 3, threads = 1;
-        enum { NO_DUPES = 1000, LEAF_INSERTIONS, ROOT_GENOME, EXCLUDE_GENOMES, DECIMALS, UCSC, AXIS_SIZES, THREADS };
+        enum { NO_DUPES = 1000, LEAF_INSERTIONS, ROOT_GENOME, EXCLUDE_GENOMES, DECIMALS, UCSC, AXIS_SIZES, BGZIP, THREADS };
         static const option longOpts[] = {{"noDupes", no_argument, nullptr, NO_DUPES},
                                           {"leafInsertions", no_argument, nullptr, LEAF_INSERTIONS},
                                           {"rootGenome", required_argument, nullptr, ROOT_GENOME},
@@ -351,6 +355,7 @@ int main_wig(int argc, char **argv) {
                                           {"decimals", required_argument, nullptr, DECIMALS},
                                           {"ucscSequenceNames", no_argument, nullptr, UCSC},
                                           {"axisSizes", required_argument, nullptr, AXIS_SIZES},
+                                          {"bgzip", no_argument, nullptr, BGZIP},
                                           {"threads", required_argument, nullptr, THREADS},
                                           {"help", no_argument, nullptr, 'h'},
                                           {nullptr, 0, nullptr, 0}};
@@ -367,6 +372,7 @@ int main_wig(int argc, char **argv) {
             case DECIMALS: decimals = parseInt("decimals", optarg); break;
             case UCSC: ucsc = true; break;
             case AXIS_SIZES: axisSizes = optarg; break;
+            case BGZIP: bgzip = true; break;
             case THREADS: threads = parseInt("threads", optarg); break;
             case 'h': cout << WIG_USAGE; return 0;
             default: throw CliError("bad option");
@@ -404,7 +410,7 @@ int main_wig(int argc, char **argv) {
             if (!below) throw runtime_error(g->name() + " is not in the subtree of " + backbone->name());
             if (excluded.count(g)) throw CliError(g->name() + " is excluded: it has no rows");
             targets[t].genome = g;
-            targets[t].outPath = toDirectory ? outPath + "/" + g->name() + ".wig" : outPath;
+            targets[t].outPath = toDirectory ? outPath + "/" + g->name() + (bgzip ? ".wig.gz" : ".wig") : outPath;
         }
         if (toDirectory && !isDirectory(outPath) && mkdir(outPath.c_str(), 0777) != 0 && !isDirectory(outPath))
             throw runtime_error("cannot make the directory " + outPath + ": " + strerror(errno));
@@ -675,8 +681,8 @@ int main_wig(int argc, char **argv) {
                 for (int64_t s = 0; s < g->sequenceLength(q); s += WRITE_BLOCK)
                     blocks.push_back(Block{q, s, min(g->sequenceLength(q), s + WRITE_BLOCK)});
             const bool toStdout = t.outPath == "stdout" || t.outPath == "-";
-            FILE *out = toStdout ? stdout : fopen(t.outPath.c_str(), "w");
-            if (!out) throw runtime_error("cannot write " + t.outPath);
+            const bool bgzf = bgzip || (t.outPath.size() > 3 && t.outPath.compare(t.outPath.size() - 3, 3, ".gz") == 0);
+            FileSink out(toStdout ? string("stdout") : t.outPath);
             orderedParallel<pair<string, uint64_t>>(
                 blocks.size(), (int)threads,
                 [&](size_t k) {
@@ -701,13 +707,21 @@ int main_wig(int argc, char **argv) {
                         r.first.append(buf, (size_t)k2);
                         r.second++;
                     }
+                    if (bgzf) {   /* each block compressed on its own, so the same for any thread count */
+                        StringSink z;
+                        TextOut text(z, true);
+                        text.put(r.first);
+                        text.finish();
+                        r.first.swap(z.bytes);
+                    }
                     return r;
                 },
                 [&](size_t, pair<string, uint64_t> &r) {
-                    if (fwrite(r.first.data(), 1, r.first.size(), out) != r.first.size()) throw runtime_error("cannot write " + t.outPath);
+                    out.write(r.first.data(), r.first.size());
                     t.projected += r.second;
                 });
-            if (toStdout ? fflush(out) != 0 : fclose(out) != 0) throw runtime_error("cannot write " + t.outPath);
+            if (bgzf) writeBgzfEof(out);
+            out.close();
             vector<float>().swap(t.score);
             cerr << "hal wig: " << g->name() << ": " << t.inColumns << " bases in columns of the wig's axis sequences, " << t.projected
                  << " with a score" << endl;

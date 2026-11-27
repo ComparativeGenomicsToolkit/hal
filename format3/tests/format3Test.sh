@@ -64,6 +64,20 @@ refuses "a wrong parent in the roster" "$BIN/hal" validate "$TMP/t"
 fresh; awk 'NR==1{print; next} /^genome\t/ && !held {held=$0; next} {print} END{print held}' "$A/manifest" >"$TMP/t/manifest"
 refuses "the root not listed first" "$BIN/hal" validate "$TMP/t"
 
+echo "hal validate --genome:"
+anc=; for g in "${G[@]}"; do
+    [ -n "$("$BIN/hal" stats "$A" --children "$g")" ] && [ -n "$("$BIN/hal" stats "$A" --parent "$g")" ] && { anc=$g; break; }
+done
+kids=($("$BIN/hal" stats "$A" --children "$anc")); par=$("$BIN/hal" stats "$A" --parent "$anc")
+other=; for g in "${G[@]}"; do case " $anc $par ${kids[*]} " in *" $g "*) continue ;; esac; other=$g; break; done
+check "passes on an intact alignment (--genome $anc)" "$BIN/hal" validate "$A" --genome "$anc"
+fresh; printf '\x55' | dd of="$TMP/t/genomes/$anc.hgn" bs=1 seek=300 conv=notrunc 2>/dev/null
+refuses "--genome $anc catches its corrupted .hgn" "$BIN/hal" validate "$TMP/t" --genome "$anc"
+check "--genome $other (not $anc, its parent or a child) does not read it" "$BIN/hal" validate "$TMP/t" --genome "$other"
+fresh; cp "$TMP/t/genomes/$other.hgn" "$TMP/t/genomes/${kids[0]}.hgn"
+refuses "--genome $anc catches a child's genome file that is not for it" "$BIN/hal" validate "$TMP/t" --genome "$anc" --noCrc
+refuses "--genome of a genome that is not there" "$BIN/hal" validate "$A" --genome nosuchgenome
+
 echo "hal convert --checkOnly catches:"
 fresh; cp "$TMP/t/genomes/${G[1]}.2bit" "$TMP/t/genomes/${G[2]}.2bit"
 refuses "one genome's DNA in place of another's" "$BIN/hal" convert "$TMP/r7.hdf5.hal" "$TMP/t" --checkOnly
@@ -521,6 +535,64 @@ PYEOF
     python3 "$TMP/mafcols.py" "$TMP/s.maf" | LC_ALL=C sort >"$TMP/s.cols"
     check "--refSingleCopy ($dup): the default columns without $(awk -F'\t' -v g="$dup." 'index($3, g) == 1' "$TMP/d.cols" | wc -l) bases of $dup's other rows" \
         sh -c "test \$(awk -F'\t' -v g='$dup.' 'index(\$3, g) == 1' '$TMP/d.cols' | wc -l) -gt 0 && awk -F'\t' -v g='$dup.' 'index(\$3, g) != 1' '$TMP/d.cols' | cmp -s - '$TMP/s.cols'"
+
+    # --global: hal2maf --global's columns -- every column with a leaf base, the same
+    # bases in it -- and every leaf base once; with --noAncestors, the leaves' bases
+    cat >"$TMP/gcols.py" <<'PYEOF'
+import sys, collections, gzip
+# Columns of a MAF as sets of (sequence, forward position), counted, restricted to those
+# with a base of a leaf; and each genome's bases.  usage: gcols.py a.maf b.maf leaf,leaf,...
+def load(path, leaves):
+    cols, bases = collections.Counter(), collections.Counter()
+    op = gzip.open if path.endswith(".gz") else open
+    block = []
+    def flush():
+        if not block: return
+        n = len(block[0][4])
+        pos = [r[1] for r in block]
+        cells = [[] for _ in range(n)]
+        for k, (name, start, strand, size, text) in enumerate(block):
+            p = start
+            for i, ch in enumerate(text):
+                if ch == "-": continue
+                cells[i].append((name, p if strand == "+" else size - 1 - p))
+                p += 1
+            bases[name.split(".")[0]] += p - start
+        for c in cells:
+            if LEAFONLY: c = [x for x in c if x[0].split(".")[0] in leaves]
+            if any(nm.split(".")[0] in leaves for nm, _ in c): cols[frozenset(c)] += 1
+        block.clear()
+    for line in op(path, "rt"):
+        if line.startswith("a"): flush()
+        elif line.startswith("s"):
+            f = line.split()
+            if f[1].startswith("_axis."): continue
+            block.append((f[1], int(f[2]), f[4], int(f[5]), f[6]))
+    flush()
+    return cols, bases
+leaves = set(sys.argv[3].split(","))
+LEAFONLY = len(sys.argv) > 4
+a, b = load(sys.argv[1], leaves), load(sys.argv[2], leaves)
+leafBases = lambda x: {g: n for g, n in x[1].items() if g in leaves}
+print("same" if a[0] == b[0] and leafBases(a) == leafBases(b) else
+      "DIFFERENT (%d / %d columns, %d in common)" % (sum(a[0].values()), sum(b[0].values()), sum((a[0] & b[0]).values())))
+PYEOF
+    gl=$("$BIN/hal" stats "$A" | sed -n '/^GenomeName/,$p' | awk -F', ' 'NR > 1 && $2 == 0 {print $1}' | paste -sd, -)
+    "$BIN/hal2maf" "$H" "$TMP/g.hal.maf" --global 2>/dev/null
+    "$BIN/hal" maf "$A" "$TMP/g.maf" --global 2>/dev/null
+    check "--global: hal2maf --global's columns with a leaf base, and its leaf bases" \
+        sh -c "test \"\$(python3 '$TMP/gcols.py' '$TMP/g.hal.maf' '$TMP/g.maf' '$gl')\" = same"
+    "$BIN/hal2maf" "$H" "$TMP/g.hal.maf" --global --noAncestors 2>/dev/null
+    "$BIN/hal" maf "$A" "$TMP/g.maf" --global --noAncestors 2>/dev/null
+    check "--global --noAncestors: hal2maf's columns of leaf bases" \
+        sh -c "test \"\$(python3 '$TMP/gcols.py' '$TMP/g.hal.maf' '$TMP/g.maf' '$gl' leafonly)\" = same"
+    # --minBlockLen: off at 0 (the default); on, more cuts, the same columns (this
+    # alignment's blocks are a few columns wide, so a small width cuts)
+    "$BIN/hal" maf "$A" "$TMP/m0.maf" --refGenome "$leaf" 2>/dev/null
+    "$BIN/hal" maf "$A" "$TMP/mz.maf" --refGenome "$leaf" --minBlockLen 0 2>/dev/null
+    "$BIN/hal" maf "$A" "$TMP/m3.maf" --refGenome "$leaf" --minBlockLen 3 --threads 3 2>/dev/null
+    check "--minBlockLen 0 is the default; 3 cuts more blocks of the same columns" \
+        sh -c "cmp -s '$TMP/m0.maf' '$TMP/mz.maf' && test \$(grep -c '^a' '$TMP/m3.maf') -gt \$(grep -c '^a' '$TMP/m0.maf') && test \"\$(python3 '$TMP/gcols.py' '$TMP/m0.maf' '$TMP/m3.maf' '$gl')\" = same"
 fi
 
 echo "hal maf --universal:"
@@ -802,6 +874,16 @@ rm -rf "$TMP/hwf" "$TMP/hws"
 "$BIN/hal" wig "$A" "$TMP/slow.wig" "$leaves" "$TMP/hws" --leafInsertions --decimals 9 --threads 2 2>/dev/null
 check "hal wig reads plain decimals as strtod reads the same numbers in exponent form" \
     sh -c "diff -r '$TMP/hwf' '$TMP/hws' >/dev/null && test \$(cat '$TMP'/hwf/*.wig | grep -vc '^fixedStep') -gt 100"
+rm -rf "$TMP/hwz1" "$TMP/hwz3"
+"$BIN/hal" wig "$A" "$TMP/fast.wig" "$leaves" "$TMP/hwz1" --leafInsertions --decimals 9 --bgzip 2>/dev/null
+"$BIN/hal" wig "$A" "$TMP/fast.wig" "$leaves" "$TMP/hwz3" --leafInsertions --decimals 9 --bgzip --threads 3 2>/dev/null
+bad=; for g in ${leaves//,/ }; do cmp -s <(gzip -dc "$TMP/hwz1/$g.wig.gz") "$TMP/hwf/$g.wig" || bad="$bad $g"; done
+check "hal wig --bgzip: GENOME.wig.gz, which gzip reads as the plain output" test -z "$bad" -a -n "$leaves"
+check "... byte-identical on 1 and 3 threads" diff -r "$TMP/hwz1" "$TMP/hwz3"
+g=${leaves%%,*}
+"$BIN/hal" wig "$A" "$TMP/fast.wig" "$g" "$TMP/one.wig.gz" --leafInsertions --decimals 9 2>/dev/null
+check "... and an output named .gz is the same BGZF, ending in its EOF block" \
+    sh -c "cmp -s '$TMP/one.wig.gz' '$TMP/hwz1/$g.wig.gz' && tail -c 28 '$TMP/one.wig.gz' | od -An -tx1 | tr -d ' \n' | grep -qx '1f8b08040000000000ff0600424302001b0003000000000000000000'"
 refuses "--axisRow without --universal" "$BIN/hal" maf "$A" "$TMP/x.maf" --axisRow
 refuses "hal wig with a sequence not on the axis" sh -c "printf 'fixedStep chrom=_axis.nope start=1 step=1\n1\n' >'$TMP/x.wig' && '$BIN/hal' wig '$A' '$TMP/x.wig' '$anc' '$TMP/x.out'"
 
@@ -1423,6 +1505,21 @@ else
     echo "  ok   $nsame options give halStats' output"
     check "--sequenceStats: names and lengths as halStats" \
         cmp <("$BIN/halStats" "$H" --sequenceStats "$g" | cut -d, -f1-2) <("$BIN/hal" stats "$A" --sequenceStats "$g" | cut -d, -f1-2)
+    # --coverage, --allCoverage, --percentID: the same rows as halStats (which lists them
+    # in memory order), on 3 threads.  halRandGen's DNA is the same in every genome, so
+    # --percentID's identities only come into it on real data (checked on evolver).
+    sorted() { { IFS= read -r h; echo "$h"; sort; }; }
+    nsame=0
+    for opt in "--coverage $g" "--coverage $a" "--coverage ${genomes[0]}" "--allCoverage" "--percentID $g" "--percentID $a"; do
+        if cmp -s <("$BIN/halStats" "$H" $opt 2>&1 | sorted) <("$BIN/hal" stats "$A" $opt --threads 3 2>&1 | sorted); then
+            nsame=$((nsame + 1))
+        else
+            echo "  FAIL hal stats $opt differs from halStats"; fails=$((fails + 1))
+        fi
+    done
+    echo "  ok   $nsame of --coverage (a leaf, an ancestor, the root), --allCoverage and --percentID give halStats' rows"
+    check "--coverage $g is hal coverage --columns, and the same on 1 thread" \
+        cmp <("$BIN/hal" stats "$A" --coverage "$g") <("$BIN/hal" coverage "$A" "$g" --columns | awk -F', ' 'NR == 1 {print; next} $2 > 0')
 fi
 
 echo "hal coverage against hal2maf --onlyOrthologs:"

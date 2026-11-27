@@ -74,6 +74,7 @@ struct MafOptions {
     bool refSingleCopy = false;         /* no rows for the reference's other copies */
     double breakFrac = 0.5;
     double gapBudget = 1.0;
+    int64_t minBlockLen = 0;            /* also cut where the block and what follows are both this wide; 0: off */
     int64_t maxBlockCols = 10000;
     int64_t maxBlockCells = 5000000;
     int64_t chunk = 2000000;

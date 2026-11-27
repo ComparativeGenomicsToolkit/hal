@@ -47,6 +47,9 @@ static const char *MAF_USAGE =
     "                       every break)\n"
     "  --gapBudget G        cut a block before its gap cells exceed G x its aligned bases (default 1;\n"
     "                       0.1 with --universal)\n"
+    "  --minBlockLen M      also cut a block at a row's start or end where it and the stretch\n"
+    "                       to the next such place are both at least M columns wide (taffy\n"
+    "                       norm's -m, inverted; default 0: off)\n"
     "  --maxBlockCols N     at most N columns per block (default 10000)\n"
     "  --maxBlockCells N    at most N cells, rows x columns, per block (default 5000000)\n"
     "  --noDna              write N for every base\n"
@@ -67,6 +70,9 @@ static const char *MAF_USAGE =
     "  --leafInsertions     leaves' bases with no parent get columns too: every base of every\n"
     "                       genome once\n"
     "  --allAncestorRows    ancestors have rows for every base, not only their own intervals'\n"
+    "  --global             --universal --leafInsertions --allAncestorRows (with --noAncestors,\n"
+    "                       not the last): hal2maf --global's columns, every leaf base once, in\n"
+    "                       axis order, plus the ancestral bases with no leaf base below them\n"
     "  --universalBed FILE  the column axis as BED: sequence, start, end, first column, depth,\n"
     "                       strand (.gz: BGZF)\n"
     "  --axisRow            row 0 is the axis: a sequence _axis.<range> (the root's sequence, or a\n"
@@ -89,7 +95,7 @@ int main_maf(int argc, char **argv) {
             TARGET_GENOMES, ROOT_GENOME, BREAK_FRAC, GAP_BUDGET, MAX_BLOCK_COLS, MAX_BLOCK_CELLS, CHUNK, NO_DNA,
             ONLY_SEQUENCE_NAMES, UNCOMPRESSED, BGZIP, MAX_REF_GAP, MAX_BLOCK_LEN, JOIN_GAP, THREADS, TAF,
             NO_RUN_LENGTH, EXCLUDE_GENOMES, REF_SINGLE_COPY, UNIVERSAL, LEAF_INSERTIONS, ALL_ANCESTOR_ROWS, UNIVERSAL_BED,
-            AXIS_ROW, AXIS_SIZES
+            AXIS_ROW, AXIS_SIZES, GLOBAL, MIN_BLOCK_LEN
         };
         static const option longOpts[] = {
             {"refGenome", required_argument, nullptr, REF_GENOME},
@@ -125,9 +131,11 @@ int main_maf(int argc, char **argv) {
             {"axisSizes", required_argument, nullptr, AXIS_SIZES},
             {"maxRefGap", required_argument, nullptr, MAX_REF_GAP},
             {"maxBlockLen", required_argument, nullptr, MAX_BLOCK_LEN},
+            {"global", no_argument, nullptr, GLOBAL},
+            {"minBlockLen", required_argument, nullptr, MIN_BLOCK_LEN},
             {"help", no_argument, nullptr, 'h'},
             {nullptr, 0, nullptr, 0}};
-        bool joinGapGiven = false, gapBudgetGiven = false;
+        bool joinGapGiven = false, gapBudgetGiven = false, global = false;
         int c;
         while ((c = getopt_long(argc, argv, "h", longOpts, nullptr)) != -1) {
             switch (c) {
@@ -174,6 +182,8 @@ int main_maf(int argc, char **argv) {
             case UNIVERSAL_BED: opts.universalBed = optarg; break;
             case AXIS_ROW: opts.axisRow = true; break;
             case AXIS_SIZES: opts.axisSizes = optarg; break;
+            case GLOBAL: global = true; break;
+            case MIN_BLOCK_LEN: opts.minBlockLen = parseInt("minBlockLen", optarg); break;
             case MAX_REF_GAP:
             case MAX_BLOCK_LEN:
                 throw CliError(c == MAX_REF_GAP ? "--maxRefGap is not supported: see --joinGap"
@@ -183,8 +193,14 @@ int main_maf(int argc, char **argv) {
             }
         }
         if (argc - optind != 2) throw CliError("expected 2 arguments, got " + to_string(argc - optind));
-        if (opts.maxBlockCols < 1 || opts.maxBlockCells < 1 || opts.chunk < 1 || opts.joinGap < 0 || threads < 1)
-            throw CliError("--maxBlockCols, --maxBlockCells, --chunk and --threads must be positive, --joinGap not negative");
+        if (opts.maxBlockCols < 1 || opts.maxBlockCells < 1 || opts.chunk < 1 || opts.joinGap < 0 || threads < 1 ||
+            opts.minBlockLen < 0)
+            throw CliError("--maxBlockCols, --maxBlockCells, --chunk and --threads must be positive, --joinGap and "
+                           "--minBlockLen not negative");
+        if (global) {   /* hal2maf --global, as the universal export */
+            opts.universal = opts.leafInsertions = true;
+            opts.allAncestorRows = opts.allAncestorRows || opts.ancestors;
+        }
         if (bgzip && uncompressed) throw CliError("--bgzip and --uncompressed cannot be combined");
         string dir = argv[optind], outPath = argv[optind + 1];
         auto endsWith = [](const string &s, const string &t) { return s.size() >= t.size() && !s.compare(s.size() - t.size(), t.size(), t); };

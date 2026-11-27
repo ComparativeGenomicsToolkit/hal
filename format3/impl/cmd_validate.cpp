@@ -19,6 +19,9 @@
  *               the genome's own sequences, and every chunk of it is sound and decodes
  *   orphans     no member the manifest does not name
  *   pack        every member's bytes match the CRC-32 in the pack's index
+ *
+ * --genome G checks G's files in full, its parent's and children's tables against its
+ * own, the manifest and tree, and nothing else (no orphans, no pack index).
  */
 #include "hal3/hal3Writer.h"
 #include "hal3Cli.h"
@@ -27,6 +30,7 @@
 
 #include <getopt.h>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -40,18 +44,30 @@ static const char *VALIDATE_USAGE =
     "parent's and its DNA.\n"
     "options:\n"
     "  --noCrc      skip the whole-file checksums\n"
+    "  --genome G   check only G (repeatable, or G1,G2,...): its files in full, and its\n"
+    "               parent's and children's sequence tables against its own, as halValidate\n"
+    "               --genome; the manifest and tree are always checked\n"
     "  -h, --help\n";
 
 static int validate(int argc, char **argv) {
     bool doCrc = true;
-    enum { NO_CRC = 1000 };
+    vector<string> genomes;
+    enum { NO_CRC = 1000, GENOME };
     static const option longOpts[] = {{"noCrc", no_argument, nullptr, NO_CRC},
+                                      {"genome", required_argument, nullptr, GENOME},
                                       {"help", no_argument, nullptr, 'h'},
                                       {nullptr, 0, nullptr, 0}};
     int c;
     while ((c = getopt_long(argc, argv, "h", longOpts, nullptr)) != -1) {
         switch (c) {
         case NO_CRC: doCrc = false; break;
+        case GENOME: {
+            stringstream ss(optarg);
+            string g;
+            while (getline(ss, g, ','))
+                if (!g.empty()) genomes.push_back(g);
+            break;
+        }
         case 'h': cout << VALIDATE_USAGE; return 0;
         default: throw CliError("bad option");
         }
@@ -67,10 +83,11 @@ static int validate(int argc, char **argv) {
     }
     api::ValidateOptions vo;
     vo.checksums = doCrc;
+    vo.genomes = genomes;
     vector<string> problems = api::validate(dir, vo);
     for (size_t i = 0; i < problems.size() && i < 50; i++) cerr << "  FAIL " << problems[i] << endl;
-    cout << dir << ": " << m.genomes.size() << " genomes, " << (problems.empty() ? "ok" : "FAILED (" + to_string(problems.size()) + " problems)")
-         << endl;
+    cout << dir << ": " << (genomes.empty() ? to_string(m.genomes.size()) + " genomes" : to_string(genomes.size()) + " of " + to_string(m.genomes.size()) + " genomes")
+         << ", " << (problems.empty() ? "ok" : "FAILED (" + to_string(problems.size()) + " problems)") << endl;
     return problems.empty() ? 0 : 1;
 }
 

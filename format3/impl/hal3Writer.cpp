@@ -604,14 +604,24 @@ vector<string> validate(const string &path, const ValidateOptions &opts) {
         fail(e.what());
     }
 
-    /* ---- each genome */
+    /* ---- each genome; with opts.genomes those in full, their parents' and children's
+     * tables only, and the rest not at all */
+    set<string> only(opts.genomes.begin(), opts.genomes.end()), parents;
+    for (const string &x : only) {
+        const GenomeEntry *e = m.find(x);
+        if (!e) fail("there is no genome " + x);
+        else if (!e->parent.empty()) parents.insert(e->parent);
+    }
     map<string, vector<pair<string, uint64_t>>> tables;   /* genome -> its axis a */
     set<string> named;
     for (const GenomeEntry &g : m.genomes) {
+        const bool full = only.empty() || only.count(g.name), childOf = !g.parent.empty() && only.count(g.parent);
+        if (!full && !childOf && !parents.count(g.name)) continue;
         string gname = "genome " + g.name;
         named.insert(g.hgnPath);
         if (!g.dnaPath.empty()) named.insert(g.dnaPath);
         for (const MemberRef &mr : g.members) {
+            if (!full) break;
             if (!named.insert(mr.path).second) fail(gname + ": its " + mr.role + " member " + mr.path + " is named twice");
             if (!store->has(mr.path)) {
                 fail(gname + ": its " + mr.role + " member " + mr.path + " is missing");
@@ -626,7 +636,7 @@ vector<string> validate(const string &path, const ValidateOptions &opts) {
                 }
             }
         }
-        if (opts.checksums) {
+        if (opts.checksums && full) {
             try {
                 if ((uint64_t)store->size(g.hgnPath) != g.hgnBytes || store->crc(g.hgnPath) != g.hgnCrc)
                     fail(gname + ": " + g.hgnPath + " size or CRC differs from the manifest");
@@ -650,11 +660,13 @@ vector<string> validate(const string &path, const ValidateOptions &opts) {
         const char *mg = lmap_meta_get(lf, "hal.genome"), *mp = lmap_meta_get(lf, "hal.parent");
         if (!mg || g.name != mg) fail(gname + ": the .hgn says it is " + (mg ? mg : "(none)"));
         if (g.parent != (mp ? mp : "")) fail(gname + ": the .hgn names parent " + (mp ? mp : "(none)"));
-        if (opts.deep && lmap_verify(lf) != 0) fail(gname + ": liftmap integrity check failed");
-        if (lmap_a_overlap(lf)) fail(gname + ": axis a overlaps -- some base has more than one parent position");
-        lmap_file_stats st;
-        lmap_get_stats(lf, &st);
-        if (g.parent.empty() && (st.runs || lmap_n_members(lf, 1))) fail(gname + ": the root has runs or parent sequences");
+        if (full) {
+            if (opts.deep && lmap_verify(lf) != 0) fail(gname + ": liftmap integrity check failed");
+            if (lmap_a_overlap(lf)) fail(gname + ": axis a overlaps -- some base has more than one parent position");
+            lmap_file_stats st;
+            lmap_get_stats(lf, &st);
+            if (g.parent.empty() && (st.runs || lmap_n_members(lf, 1))) fail(gname + ": the root has runs or parent sequences");
+        }
         vector<pair<string, uint64_t>> &t = tables[g.name];
         uint64_t total = 0;
         for (uint32_t i = 0; i < lmap_n_members(lf, 0); i++) {
@@ -665,7 +677,7 @@ vector<string> validate(const string &path, const ValidateOptions &opts) {
         if (t.size() != g.numSequences || total != g.length)
             fail(gname + ": " + to_string(t.size()) + " sequences, " + to_string(total) + " bp; the manifest says " +
                  to_string(g.numSequences) + ", " + to_string(g.length));
-        if (!g.dnaPath.empty()) {
+        if (full && !g.dnaPath.empty()) {
             unique_ptr<tb_file, void (*)(tb_file *)> d(nullptr, tb_close);
             if (!store->has(g.dnaPath)) fail(gname + ": " + g.dnaPath + " is missing");
             else {
@@ -690,7 +702,7 @@ vector<string> validate(const string &path, const ValidateOptions &opts) {
             }
         }
         /* likelihoods: for this genome's sequences, every chunk sound */
-        if (const MemberRef *mr = g.member("lik")) {
+        if (const MemberRef *mr = full ? g.member("lik") : nullptr) {
             if (store->has(mr->path)) {
                 try {
                     unique_ptr<LikFile> lk = LikFile::open(store->openMember(mr->path), true, mr->path);
@@ -707,7 +719,7 @@ vector<string> validate(const string &path, const ValidateOptions &opts) {
             }
         }
         /* axis b against the parent's axis a (the parent comes first in the roster) */
-        if (!g.parent.empty()) {
+        if (!g.parent.empty() && (full || childOf)) {
             auto pt = tables.find(g.parent);
             if (pt == tables.end()) fail(gname + ": listed before its parent " + g.parent);
             else {
@@ -727,6 +739,7 @@ vector<string> validate(const string &path, const ValidateOptions &opts) {
     }
 
     /* ---- members the manifest does not name; in a pack, members against its index */
+    if (!only.empty()) return problems;
     for (const string &n : store->members())
         if (n != MANIFEST_NAME && !named.count(n)) fail(n + " is not in the manifest");
     if (store->isPack() && opts.checksums)
