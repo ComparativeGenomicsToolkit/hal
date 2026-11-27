@@ -1,6 +1,7 @@
 /*
  * hal convert: a HAL (HDF5 or mmap) alignment to HAL format 3, as a single file (a pack)
- * or, with --directory, a directory.  The one command that needs HDF5, and so libHal.
+ * or, with --directory, a directory; or back, a format 3 alignment to HAL.  The one
+ * command that needs HDF5, and so libHal.
  *
  * Genomes are independent -- each reads only itself and its parent -- so they convert
  * in parallel, in worker processes (HDF5 is not thread-safe), each opening the input
@@ -8,9 +9,11 @@
  * is not mistaken for a finished alignment.
  */
 #include "hal.h"
+#include "hal3Alignment.h"
 #include "hal3Cli.h"
 #include "hal3Convert.h"
 #include "hal3Manifest.h"
+#include "hal3Segments.h"
 #include "hal3Store.h"
 
 #include <algorithm>
@@ -18,6 +21,7 @@
 #include <cstring>
 #include <getopt.h>
 #include <iostream>
+#include <map>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -31,6 +35,13 @@ static const char *CONVERT_USAGE =
     "genome a .hgn genome file (its branch to the parent) and a .2bit of its DNA -- written as\n"
     "one file, or with --directory as a directory.  out.hal must not exist.  Every genome is\n"
     "checked against the input afterwards.\n"
+    "Given a format 3 alignment, convert it back to HAL (--format, default hdf5), for tools\n"
+    "that read only HAL: each genome with children gets the bottom segments of its children's\n"
+    "branches together, each child top segments on them, and copies of a parent base a\n"
+    "paralogy ring whose canonical copy is the one with the smallest child coordinate (the\n"
+    "rule format 3 reads HAL's by).  Segment boundaries are where runs end, so they can differ\n"
+    "from the HAL an alignment came from; the bases aligned are the same.  Likelihoods are\n"
+    "not carried.  Then checked as the other way.\n"
     "options:\n"
     "  --threads N          genomes to convert at once, in worker processes (default 1)\n"
     "  --check N            random bases per genome to check against the input (default 10000;\n"
@@ -41,6 +52,7 @@ static const char *CONVERT_USAGE =
     "  --chunkRuns N        at most N runs per chunk (default 8192)\n"
     "  --chunkParentSpan N  at most N bases of parent sequence per chunk (default 1000000)\n"
     "  --noDna              do not write .2bit files\n"
+    "  --format F           to HAL: hdf5 or mmap (default hdf5)\n"
     "  -h, --help\n";
 
 static void mkdirOrDie(const string &path) {
@@ -64,14 +76,106 @@ static void removeTree(const string &dir, const hal3::Manifest &m) {
     rmdir(dir.c_str());
 }
 
+/* A format 3 alignment written as HAL (see the usage).  Genomes in the roster's order,
+ * parents first: each one's top segments were made with its parent's bottom segments. */
+static void convertBack(const string &inPath, const string &outPath, const string &format) {
+    if (access(outPath.c_str(), F_OK) == 0) throw hal_exception(outPath + " already exists");
+    hal3::Alignment in(inPath);
+    const hal3::Manifest &m = in.manifest();
+    for (const hal3::GenomeEntry &e : m.genomes)
+        for (const hal3::MemberRef &mr : e.members)
+            cerr << "hal convert: " << e.name << "'s " << mr.role << " member is not carried to HAL" << endl;
+    AlignmentPtr out(openHalAlignment(outPath, nullptr, CREATE_ACCESS, format));
+    if (!m.meta.empty()) {
+        try {
+            for (const auto &kv : m.meta) out->getMetaData()->set(kv.first, kv.second);
+        } catch (hal_exception &) {
+            cerr << "hal convert: the " << format << " backend keeps no alignment metadata: not carried" << endl;
+        }
+    }
+    for (const hal3::GenomeEntry &e : m.genomes) {
+        if (e.parent.empty()) out->addRootGenome(e.name);
+        else out->addLeafGenome(e.name, e.parent, e.branchLength);
+    }
+    map<const hal3::Genome *, hal3::TopSegments> pending;   /* children's tops, until their turn */
+    string dna;
+    for (const hal3::GenomeEntry &e : m.genomes) {
+        const hal3::Genome *g = in.genome(e.name);
+        hal3::TopSegments tops;
+        auto pt = pending.find(g);
+        if (pt != pending.end()) {
+            tops = move(pt->second);
+            pending.erase(pt);
+        }
+        hal3::BottomSegments bottoms;
+        vector<hal3::TopSegments> kids;
+        if (!g->children().empty()) hal3::branchSegments(g, bottoms, kids);
+        vector<Sequence::Info> dims;
+        for (uint32_t i = 0; i < g->numSequences(); i++)
+            dims.push_back(Sequence::Info(g->sequenceName(i), (hal_size_t)g->sequenceLength(i), g->parent() ? tops.perSequence.at(i) : 0,
+                                          g->children().empty() ? 0 : bottoms.perSequence.at(i)));
+        Genome *h = out->openGenome(e.name);
+        if (!h) throw hal_exception("cannot open genome " + e.name + " of " + outPath);
+        h->setDimensions(dims, !e.dnaPath.empty());
+        if (tops.size()) {
+            TopSegmentIteratorPtr ti = h->getTopSegmentIterator();
+            for (size_t k = 0; k < tops.size(); k++, ti->toRight()) {
+                TopSegment *t = ti->getTopSegment();
+                t->setCoordinates(tops.start[k], (hal_size_t)tops.length[k]);
+                t->setParentIndex(tops.parent[k] < 0 ? NULL_INDEX : tops.parent[k]);
+                t->setParentReversed(tops.reversed[k] != 0);
+                t->setNextParalogyIndex(tops.nextParalogy[k] < 0 ? NULL_INDEX : tops.nextParalogy[k]);
+                t->setBottomParseIndex(NULL_INDEX);
+            }
+        }
+        if (bottoms.size()) {
+            BottomSegmentIteratorPtr bi = h->getBottomSegmentIterator();
+            for (size_t k = 0; k < bottoms.size(); k++, bi->toRight()) {
+                BottomSegment *b = bi->getBottomSegment();
+                b->setCoordinates(bottoms.start[k], (hal_size_t)bottoms.length[k]);
+                for (size_t c = 0; c < bottoms.child.size(); c++) {
+                    b->setChildIndex(c, bottoms.child[c][k] < 0 ? NULL_INDEX : bottoms.child[c][k]);
+                    b->setChildReversed(c, bottoms.childReversed[c][k] != 0);
+                }
+                b->setTopParseIndex(NULL_INDEX);
+            }
+        }
+        h->fixParseInfo();
+        if (!e.dnaPath.empty()) {
+            hal3::DnaReader reader(in);
+            for (uint32_t i = 0; i < g->numSequences(); i++) {
+                Sequence *s = h->getSequence(g->sequenceName(i));
+                const int64_t len = g->sequenceLength(i), step = (int64_t)1 << 24;
+                for (int64_t at = 0; at < len; at += step) {
+                    const int64_t k = min(step, len - at);
+                    reader.fetch(g, i, at, at + k, dna);
+                    s->setSubString(dna, (hal_size_t)at, (hal_size_t)k);
+                    reader.recycle();
+                }
+            }
+        }
+        lmap_file *f = g->hgn();
+        for (uint32_t i = 0; i < lmap_meta_count(f); i++) {
+            const char *k, *v;
+            if (lmap_meta_at(f, i, &k, &v) == 0 && strncmp(k, "hal.meta.", 9) == 0) h->getMetaData()->set(k + 9, v);
+        }
+        for (size_t c = 0; c < kids.size(); c++) pending[g->children()[c]] = move(kids[c]);
+        cout << e.name << "\t" << tops.size() << " top segments, " << bottoms.size() << " bottom segments"
+             << (e.dnaPath.empty() ? "" : ", DNA") << endl;
+        out->closeGenome(h);
+    }
+    out->close();
+}
+
 static int convert(int argc, char **argv) {
     string inPath, outPath, outDir;
     int threads = 1;
     uint64_t checkSamples = 10000;
     bool checkOnly = false, directory = false;
+    string format = "hdf5";
     hal3::ConvertOptions opts;
     {
-        enum { THREADS = 1000, CHECK, CHECK_ONLY, CHUNK_RUNS, CHUNK_PARENT_SPAN, NO_DNA, DIRECTORY };
+        enum { THREADS = 1000, CHECK, CHECK_ONLY, CHUNK_RUNS, CHUNK_PARENT_SPAN, NO_DNA, DIRECTORY, FORMAT };
         static const option longOpts[] = {{"threads", required_argument, nullptr, THREADS},
                                           {"check", required_argument, nullptr, CHECK},
                                           {"checkOnly", no_argument, nullptr, CHECK_ONLY},
@@ -79,6 +183,7 @@ static int convert(int argc, char **argv) {
                                           {"chunkParentSpan", required_argument, nullptr, CHUNK_PARENT_SPAN},
                                           {"noDna", no_argument, nullptr, NO_DNA},
                                           {"directory", no_argument, nullptr, DIRECTORY},
+                                          {"format", required_argument, nullptr, FORMAT},
                                           {"help", no_argument, nullptr, 'h'},
                                           {nullptr, 0, nullptr, 0}};
         int c;
@@ -91,6 +196,10 @@ static int convert(int argc, char **argv) {
             case CHUNK_PARENT_SPAN: opts.chunkParentSpan = (uint64_t)hal3::parseInt("chunkParentSpan", optarg); break;
             case NO_DNA: opts.dna = false; break;
             case DIRECTORY: directory = true; break;
+            case FORMAT:
+                format = optarg;
+                if (format != "hdf5" && format != "mmap") throw hal3::CliError("--format must be hdf5 or mmap");
+                break;
             case 'h': cout << CONVERT_USAGE; return 0;
             default: throw hal3::CliError("bad option");
             }
@@ -99,6 +208,30 @@ static int convert(int argc, char **argv) {
         inPath = argv[optind];
         outPath = argv[optind + 1];
     }
+
+    /* format 3 to HAL: the input is no HAL file but a format 3 alignment */
+    bool toHal = false;
+    if (detectHalAlignmentFormat(inPath).empty()) {
+        try {
+            toHal = hal3::Store::open(inPath)->has(hal3::MANIFEST_NAME);
+        } catch (exception &) {
+        }
+    }
+    if (toHal) {
+        if (checkOnly || directory) throw hal3::CliError("--checkOnly and --directory are for converting to format 3");
+        convertBack(inPath, outPath, format);
+        if (checkSamples) {
+            AlignmentConstPtr h(openHalAlignment(outPath, nullptr));
+            unique_ptr<hal3::Store> store = hal3::Store::open(inPath);
+            hal3::Manifest m = hal3::Manifest::parse(store->read(hal3::MANIFEST_NAME), inPath);
+            uint64_t bad = 0;
+            for (size_t k = 0; k < m.genomes.size(); k++) bad += hal3::checkGenome(h.get(), m.genomes[k].name, *store, checkSamples, k + 1, cerr);
+            if (bad) throw hal_exception("the check against " + inPath + " failed (" + to_string(bad) + " mismatches)");
+        }
+        cout << "wrote " << outPath << (checkSamples ? ", checked" : "") << endl;
+        return 0;
+    }
+    if (format != "hdf5") throw hal3::CliError("--format is for converting to HAL");
 
     {
         /* the genomes are written to a directory -- out.hal itself with --directory, else a

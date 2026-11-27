@@ -264,6 +264,47 @@ PYEOF
         "$BIN/hal" liftover "$A" "$leaf" "$TMP/c6.bed" "$root" "$TMP/x.bed" --coalescenceLimit "$leaf" --noDupes
 fi
 
+echo "hal convert from format 3 to HAL:"
+if [ ! -x "$BIN/halValidate" ] || [ ! -x "$BIN/halLiftover" ] || [ ! -x "$BIN/halStats" ]; then
+    echo "  skip (needs halValidate, halLiftover and halStats)"
+else
+    for seed in 1 7 23; do
+        A="$TMP/r$seed.hdf5"
+        rm -rf "$TMP/b$seed.hal" "$TMP/b$seed.mmap.hal" "$TMP/b$seed" "$TMP/b$seed.m"
+        check "seed $seed: to HAL, checked against the format 3 input, and halValidate passes" \
+            sh -c "'$BIN/hal' convert '$A' '$TMP/b$seed.hal' --check 2000 >/dev/null && '$BIN/halValidate' '$TMP/b$seed.hal' >/dev/null"
+        "$BIN/hal" convert "$TMP/b$seed.hal" "$TMP/b$seed" --directory >/dev/null 2>&1
+        check "seed $seed: ... and back to format 3, every file as the first conversion's" diff -r "$A" "$TMP/b$seed"
+        "$BIN/hal" convert "$A" "$TMP/b$seed.mmap.hal" --format mmap >/dev/null 2>&1
+        "$BIN/hal" convert "$TMP/b$seed.mmap.hal" "$TMP/b$seed.m" --directory >/dev/null 2>&1
+        check "seed $seed: the same through mmap" diff -r "$A/genomes" "$TMP/b$seed.m/genomes"
+        check "seed $seed: no more top segments than the HAL it came from" \
+            sh -c "test \$('$BIN/halStats' '$TMP/b$seed.hal' | awk -F', ' 'NR > 2 && NF > 4 {t += \$5} END {print t}') -le \$('$BIN/halStats' '$TMP/r$seed.hdf5.hal' | awk -F', ' 'NR > 2 && NF > 4 {t += \$5} END {print t}')"
+    done
+    # halLiftover on the HAL written back follows canonical pointers made by format 3's rule,
+    # so --noDupes must now agree with hal liftover (on halRandGen's own HALs it cannot)
+    H="$TMP/b7.hal"; A="$TMP/r7.hdf5"
+    genomes=($("$BIN/halStats" --genomes "$H"))
+    nl=0; bad=0
+    for src in "${genomes[@]:0:4}"; do
+        "$BIN/halStats" --sequenceStats "$src" "$H" | awk -F', ' 'NR>1 && $2>0 {print $1"\t"$2}' >"$TMP/seqs"
+        awk 'BEGIN{srand(17)} {n[NR]=$1; l[NR]=$2} END{for (i=0;i<30;i++){k=1+int(rand()*NR); w=1+int(rand()*2000); s=int(rand()*l[k]); if(s+w>l[k]) w=l[k]-s; if(w<1) continue;
+            printf "%s\t%d\t%d\tr%d\t0\t%s\n", n[k], s, s+w, i, substr("+-", 1+int(rand()*2), 1)}}' "$TMP/seqs" >"$TMP/bk.bed"
+        for tgt in "${genomes[@]}"; do
+            [ "$src" = "$tgt" ] && continue
+            for d in "" --noDupes; do
+                "$BIN/halLiftover" "$H" "$src" "$TMP/bk.bed" "$tgt" "$TMP/hal.bed" $d 2>/dev/null
+                "$BIN/hal" liftover "$A" "$src" "$TMP/bk.bed" "$tgt" "$TMP/f3.bed" $d 2>/dev/null
+                nl=$((nl + 1))
+                [ "$(python3 "$TMP/cmp.py" same "$TMP/hal.bed" "$TMP/f3.bed")" = DIFFERENT ] && bad=$((bad + 1))
+            done
+        done
+    done
+    check "halLiftover on it, with and without --noDupes, maps the bases hal liftover maps ($nl runs)" test $bad -eq 0
+    refuses "--format other than hdf5 or mmap" "$BIN/hal" convert "$A" "$TMP/bx.hal" --format nope
+    refuses "an existing HAL is not overwritten" "$BIN/hal" convert "$A" "$TMP/b7.hal"
+fi
+
 echo "hal maf against hal2maf:"
 if [ ! -x "$BIN/hal2maf" ] || [ ! -x "$BIN/halStats" ]; then
     echo "  skip (needs hal2maf and halStats: build the maf and stats modules)"
