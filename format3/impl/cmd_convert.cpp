@@ -43,7 +43,8 @@ static const char *CONVERT_USAGE =
     "from the HAL an alignment came from; the bases aligned are the same.  Likelihoods are\n"
     "not carried.  Then checked as the other way.\n"
     "options:\n"
-    "  --threads N          genomes to convert at once, in worker processes (default 1)\n"
+    "  --threads N          genomes to convert at once, in worker processes (default 1; to\n"
+    "                       format 3 only, as are the --chunk options)\n"
     "  --check N            random bases per genome to check against the input (default 10000;\n"
     "                       0: none)\n"
     "  --checkOnly          convert nothing: check the existing out.hal (either form) against\n"
@@ -51,7 +52,7 @@ static const char *CONVERT_USAGE =
     "  --directory          write the directory form (out.hal/manifest, out.hal/genomes/)\n"
     "  --chunkRuns N        at most N runs per chunk (default 8192)\n"
     "  --chunkParentSpan N  at most N bases of parent sequence per chunk (default 1000000)\n"
-    "  --noDna              do not write .2bit files\n"
+    "  --noDna              do not write (or check) DNA: no .2bit files, or to HAL, no DNA\n"
     "  --format F           to HAL: hdf5 or mmap (default hdf5)\n"
     "  -h, --help\n";
 
@@ -76,10 +77,10 @@ static void removeTree(const string &dir, const hal3::Manifest &m) {
     rmdir(dir.c_str());
 }
 
-/* A format 3 alignment written as HAL (see the usage).  Genomes in the roster's order,
- * parents first: each one's top segments were made with its parent's bottom segments. */
-static void convertBack(const string &inPath, const string &outPath, const string &format) {
-    if (access(outPath.c_str(), F_OK) == 0) throw hal_exception(outPath + " already exists");
+/* A format 3 alignment written as HAL (see the usage), to outPath.  Genomes in the roster's
+ * order, parents first: each one's top segments were made with its parent's bottom
+ * segments.  withDna false: no genome gets DNA. */
+static void convertBack(const string &inPath, const string &outPath, const string &format, bool withDna) {
     hal3::Alignment in(inPath);
     const hal3::Manifest &m = in.manifest();
     for (const hal3::GenomeEntry &e : m.genomes)
@@ -116,7 +117,8 @@ static void convertBack(const string &inPath, const string &outPath, const strin
                                           g->children().empty() ? 0 : bottoms.perSequence.at(i)));
         Genome *h = out->openGenome(e.name);
         if (!h) throw hal_exception("cannot open genome " + e.name + " of " + outPath);
-        h->setDimensions(dims, !e.dnaPath.empty());
+        const bool dnaToo = withDna && !e.dnaPath.empty();
+        h->setDimensions(dims, dnaToo);
         if (tops.size()) {
             TopSegmentIteratorPtr ti = h->getTopSegmentIterator();
             for (size_t k = 0; k < tops.size(); k++, ti->toRight()) {
@@ -141,7 +143,7 @@ static void convertBack(const string &inPath, const string &outPath, const strin
             }
         }
         h->fixParseInfo();
-        if (!e.dnaPath.empty()) {
+        if (dnaToo) {
             hal3::DnaReader reader(in);
             for (uint32_t i = 0; i < g->numSequences(); i++) {
                 Sequence *s = h->getSequence(g->sequenceName(i));
@@ -161,7 +163,7 @@ static void convertBack(const string &inPath, const string &outPath, const strin
         }
         for (size_t c = 0; c < kids.size(); c++) pending[g->children()[c]] = move(kids[c]);
         cout << e.name << "\t" << tops.size() << " top segments, " << bottoms.size() << " bottom segments"
-             << (e.dnaPath.empty() ? "" : ", DNA") << endl;
+             << (dnaToo ? ", DNA" : "") << endl;
         out->closeGenome(h);
     }
     out->close();
@@ -171,7 +173,7 @@ static int convert(int argc, char **argv) {
     string inPath, outPath, outDir;
     int threads = 1;
     uint64_t checkSamples = 10000;
-    bool checkOnly = false, directory = false;
+    bool checkOnly = false, directory = false, threadsGiven = false, chunksGiven = false;
     string format = "hdf5";
     hal3::ConvertOptions opts;
     {
@@ -189,11 +191,20 @@ static int convert(int argc, char **argv) {
         int c;
         while ((c = getopt_long(argc, argv, "h", longOpts, nullptr)) != -1) {
             switch (c) {
-            case THREADS: threads = (int)max<int64_t>(1, hal3::parseInt("threads", optarg)); break;
+            case THREADS:
+                threads = (int)max<int64_t>(1, hal3::parseInt("threads", optarg));
+                threadsGiven = true;
+                break;
             case CHECK: checkSamples = (uint64_t)max<int64_t>(0, hal3::parseInt("check", optarg)); break;
             case CHECK_ONLY: checkOnly = true; break;
-            case CHUNK_RUNS: opts.chunkRuns = (uint32_t)hal3::parseInt("chunkRuns", optarg); break;
-            case CHUNK_PARENT_SPAN: opts.chunkParentSpan = (uint64_t)hal3::parseInt("chunkParentSpan", optarg); break;
+            case CHUNK_RUNS:
+                opts.chunkRuns = (uint32_t)hal3::parseInt("chunkRuns", optarg);
+                chunksGiven = true;
+                break;
+            case CHUNK_PARENT_SPAN:
+                opts.chunkParentSpan = (uint64_t)hal3::parseInt("chunkParentSpan", optarg);
+                chunksGiven = true;
+                break;
             case NO_DNA: opts.dna = false; break;
             case DIRECTORY: directory = true; break;
             case FORMAT:
@@ -219,14 +230,31 @@ static int convert(int argc, char **argv) {
     }
     if (toHal) {
         if (checkOnly || directory) throw hal3::CliError("--checkOnly and --directory are for converting to format 3");
-        convertBack(inPath, outPath, format);
-        if (checkSamples) {
-            AlignmentConstPtr h(openHalAlignment(outPath, nullptr));
-            unique_ptr<hal3::Store> store = hal3::Store::open(inPath);
-            hal3::Manifest m = hal3::Manifest::parse(store->read(hal3::MANIFEST_NAME), inPath);
-            uint64_t bad = 0;
-            for (size_t k = 0; k < m.genomes.size(); k++) bad += hal3::checkGenome(h.get(), m.genomes[k].name, *store, checkSamples, k + 1, cerr);
-            if (bad) throw hal_exception("the check against " + inPath + " failed (" + to_string(bad) + " mismatches)");
+        if (threadsGiven || chunksGiven)
+            throw hal3::CliError("--threads, --chunkRuns and --chunkParentSpan are for converting to format 3");
+        if (access(outPath.c_str(), F_OK) == 0) throw hal_exception(outPath + " already exists");
+        /* written beside out.hal and renamed to it once whole and checked: a failure leaves
+         * nothing that looks like a HAL file */
+        const string tmp = outPath + ".convert-tmp";
+        if (access(tmp.c_str(), F_OK) == 0) throw hal_exception(tmp + " exists (left by an interrupted convert?): remove it first");
+        try {
+            convertBack(inPath, tmp, format, opts.dna);
+            if (checkSamples) {
+                AlignmentConstPtr h(openHalAlignment(tmp, nullptr));
+                unique_ptr<hal3::Store> store = hal3::Store::open(inPath);
+                hal3::Manifest m = hal3::Manifest::parse(store->read(hal3::MANIFEST_NAME), inPath);
+                uint64_t bad = 0;
+                for (size_t k = 0; k < m.genomes.size(); k++) {
+                    const hal3::GenomeEntry &e = m.genomes[k];
+                    bad += hal3::checkGenome(h.get(), e.name, *store, e.hgnPath, opts.dna ? e.dnaPath : "", checkSamples, k + 1, cerr);
+                }
+                if (bad) throw hal_exception("the check against " + inPath + " failed (" + to_string(bad) + " mismatches)");
+            }
+            if (rename(tmp.c_str(), outPath.c_str()) != 0)
+                throw hal_exception("cannot rename " + tmp + " to " + outPath + ": " + strerror(errno));
+        } catch (...) {
+            unlink(tmp.c_str());
+            throw;
         }
         cout << "wrote " << outPath << (checkSamples ? ", checked" : "") << endl;
         return 0;
@@ -270,7 +298,17 @@ static int convert(int argc, char **argv) {
                 aln->closeGenome(g);
             }
         }
-        if (!checkOnly) {
+        if (checkOnly) {
+            /* the files the alignment to check names (an update in place can rename them) */
+            unique_ptr<hal3::Store> os = hal3::Store::open(outPath);
+            hal3::Manifest om = hal3::Manifest::parse(os->read(hal3::MANIFEST_NAME), outPath);
+            for (hal3::GenomeEntry &e : manifest.genomes)
+                for (const hal3::GenomeEntry &o : om.genomes)
+                    if (o.name == e.name) {
+                        e.hgnPath = o.hgnPath;
+                        e.dnaPath = opts.dna ? o.dnaPath : "";
+                    }
+        } else {
             mkdirOrDie(outDir);
             mkdirOrDie(genomesDir);
         }
@@ -300,7 +338,8 @@ static int convert(int argc, char **argv) {
                     hal3::GenomeConversion c;
                     if (!checkOnly) c = hal3::convertGenome(aln.get(), n, genomesDir, opts);
                     if (checkSamples && !store) store = hal3::Store::open(checkOnly ? outPath : outDir);
-                    uint64_t bad = checkSamples ? hal3::checkGenome(aln.get(), n, *store, checkSamples, k + 1, cerr) : 0;
+                    const hal3::GenomeEntry &ge = manifest.genomes[order[k]];
+                    uint64_t bad = checkSamples ? hal3::checkGenome(aln.get(), n, *store, ge.hgnPath, ge.dnaPath, checkSamples, k + 1, cerr) : 0;
                     if (checkOnly) {
                         cout << n << "\t" << (bad ? "CHECK FAILED (" + to_string(bad) + ")" : "checked") << endl;
                         if (bad) rc = 1;
@@ -325,7 +364,10 @@ static int convert(int argc, char **argv) {
             int status = 0;
             if (waitpid(p, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) failed = true;
         }
-        if (failed) throw hal_exception(checkOnly ? "check failed" : "conversion failed; no manifest written");
+        if (failed) {
+            if (!checkOnly) removeTree(outDir, manifest);
+            throw hal_exception(checkOnly ? "check failed" : "conversion failed; nothing written");
+        }
         if (checkOnly) return 0;
 
         for (hal3::GenomeEntry &e : manifest.genomes) {

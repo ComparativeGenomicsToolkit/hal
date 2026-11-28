@@ -115,8 +115,8 @@ GenomeConversion convertGenome(const Alignment *alignment, const string &name, c
     return out;
 }
 
-uint64_t checkGenome(const Alignment *alignment, const string &name, const Store &store, uint64_t nSamples,
-                     uint64_t seed, ostream &log) {
+uint64_t checkGenome(const Alignment *alignment, const string &name, const Store &store, const string &hgnPath,
+                     const string &dnaPath, uint64_t nSamples, uint64_t seed, ostream &log) {
     uint64_t bad = 0;
     auto complain = [&](const string &what) {
         if (bad++ < 10) log << "  " << name << ": " << what << "\n";
@@ -125,12 +125,12 @@ uint64_t checkGenome(const Alignment *alignment, const string &name, const Store
     const Genome *parent = genome->getParent();
     vector<SeqInfo> seqs = sequencesOf(genome), pseqs;
     if (parent) pseqs = sequencesOf(parent);
-    string stem = "genomes/" + genomeFileStem(name);
 
     unique_ptr<lmap_file, void (*)(lmap_file *)> f(nullptr, lmap_close);
-    if (store.has(stem + ".hgn")) f.reset(lmap_open_io(store.openMember(stem + ".hgn"), 1));
+    if (store.has(hgnPath)) f.reset(lmap_open_io(store.openMember(hgnPath), 1));
     if (!f) {
-        complain("cannot open " + stem + ".hgn");
+        complain("cannot open " + hgnPath);
+        alignment->closeGenome(genome);
         return bad;
     }
     /* sequence tables, both axes */
@@ -148,13 +148,15 @@ uint64_t checkGenome(const Alignment *alignment, const string &name, const Store
                 complain("parent sequence " + pseqs[i].name + " differs");
         }
     unique_ptr<tb_file, void (*)(tb_file *)> dna(NULL, tb_close);
-    if (genome->containsDNAArray()) {
-        if (store.has(stem + ".2bit")) {
-            lmap_io *io = store.openMember(stem + ".2bit");
+    if (!dnaPath.empty() && !genome->containsDNAArray()) {
+        complain("HAL has no DNA for it");
+    } else if (!dnaPath.empty()) {
+        if (store.has(dnaPath)) {
+            lmap_io *io = store.openMember(dnaPath);
             dna.reset(tb_open_io(io, 1));
             if (!dna) lmap_io_close(io);
         }
-        if (!dna) complain("cannot open " + stem + ".2bit");
+        if (!dna) complain("cannot open " + dnaPath);
         else if (tb_n_seqs(dna.get()) != seqs.size()) complain(".2bit has the wrong number of sequences");
         else
             for (size_t i = 0; i < seqs.size(); i++)

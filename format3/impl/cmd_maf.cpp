@@ -70,9 +70,10 @@ static const char *MAF_USAGE =
     "  --leafInsertions     leaves' bases with no parent get columns too: every base of every\n"
     "                       genome once\n"
     "  --allAncestorRows    ancestors have rows for every base, not only their own intervals'\n"
-    "  --global             --universal --leafInsertions --allAncestorRows (with --noAncestors,\n"
-    "                       not the last): hal2maf --global's columns, every leaf base once, in\n"
-    "                       axis order, plus the ancestral bases with no leaf base below them\n"
+    "  --global             --universal --leafInsertions --allAncestorRows: hal2maf --global's\n"
+    "                       columns, every base once, in axis order.  Not with --noAncestors:\n"
+    "                       ancestors keep their own intervals' rows in a universal export\n"
+    "                       (--universal --leafInsertions is the nearest)\n"
     "  --universalBed FILE  the column axis as BED: sequence, start, end, first column, depth,\n"
     "                       strand (.gz: BGZF)\n"
     "  --axisRow            row 0 is the axis: a sequence _axis.<range> (the root's sequence, or a\n"
@@ -198,8 +199,10 @@ int main_maf(int argc, char **argv) {
             throw CliError("--maxBlockCols, --maxBlockCells, --chunk and --threads must be positive, --joinGap and "
                            "--minBlockLen not negative");
         if (global) {   /* hal2maf --global, as the universal export */
-            opts.universal = opts.leafInsertions = true;
-            opts.allAncestorRows = opts.allAncestorRows || opts.ancestors;
+            if (!opts.ancestors)
+                throw CliError("--global cannot be combined with --noAncestors: a universal export keeps the ancestors' rows "
+                               "of their own intervals (--universal --leafInsertions is the nearest)");
+            opts.universal = opts.leafInsertions = opts.allAncestorRows = true;
         }
         if (bgzip && uncompressed) throw CliError("--bgzip and --uncompressed cannot be combined");
         string dir = argv[optind], outPath = argv[optind + 1];

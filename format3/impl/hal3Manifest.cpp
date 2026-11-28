@@ -12,6 +12,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <unistd.h>
 #include <zlib.h>
 
 using namespace std;
@@ -135,7 +136,9 @@ void Manifest::write(const string &path) const {
     FILE *f = fopen(partial.c_str(), "w");
     if (!f) throw runtime_error("cannot write " + partial + ": " + strerror(errno));
     fwrite(t.data(), 1, t.size(), f);
-    if (ferror(f) | fclose(f)) {
+    /* on disk before the rename, so a crash leaves the old manifest or the whole new one */
+    bool bad = ferror(f) || fflush(f) != 0 || fsync(fileno(f)) != 0;
+    if (fclose(f) != 0 || bad) {
         remove(partial.c_str());
         throw runtime_error("cannot write " + partial);
     }

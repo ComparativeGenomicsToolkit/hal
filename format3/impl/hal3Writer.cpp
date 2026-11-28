@@ -433,7 +433,7 @@ void merge(const vector<string> &fragments, const string &out, const map<string,
         const string stem = "genomes/" + genomeFileStem(g);
         p.e.hgnPath = stem + ".hgn";
         p.e.dnaPath = p.hasDna ? stem + ".2bit" : "";
-        for (MemberRef &mr : p.e.members) mr.path = stem + mr.path.substr(mr.path.rfind('/') + 1).substr(genomeFileStem(g).size());
+        for (MemberRef &mr : p.e.members) mr.path = stem + memberExtension(mr.role);
         entries.push_back(p.e);
         picks[g] = p;
     }

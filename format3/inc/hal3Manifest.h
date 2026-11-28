@@ -26,7 +26,10 @@
  *   member  <genome> <role> <path> <bytes> <crc32>     (after its genome's line)
  *
  * Paths are member names, `genomes/<name>` (no other '/', no "." or ".."), each named
- * once: relative to the manifest's directory, or in a pack the names in its index.  Lines
+ * once: relative to the manifest's directory, or in a pack the names in its index.  The
+ * tools name a genome's files genomes/<stem>.hgn, .2bit, .hlk (genomeFileStem), but an
+ * update in place of a directory writes a rewritten file beside the old one, as
+ * genomes/<stem>~2.hgn and so on, so paths come from the manifest, never from names.  Lines
  * starting with '#' after the first are comments.  This code depends on nothing in the
  * rest of HAL.
  */

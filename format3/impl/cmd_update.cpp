@@ -52,8 +52,10 @@ static const char *UPDATE_USAGE =
     "                         likelihoods are rewritten with the new names\n"
     "  --renameSequence G:OLD=NEW  rename one of G's sequences\n"
     "options:\n"
-    "  --inPlace              change in.hal itself: for a single file, one crash-safe\n"
-    "                         transaction whose cost is the new data, not the file\n"
+    "  --inPlace              change in.hal itself, as one crash-safe transaction whose\n"
+    "                         cost is the new data, not the file.  In the directory form a\n"
+    "                         rewritten file can take a new name (genomes/G~2.hgn), so that\n"
+    "                         the old one stays whole until the new manifest replaces the old\n"
     "  --directory            write out.hal as a directory\n"
     "  --dryRun               check the result and say what would change; write nothing\n"
     "  -h, --help\n";
@@ -175,6 +177,7 @@ int main_update(int argc, char **argv) {
                 set<string> olds, news;
                 string line;
                 for (size_t n = 1; getline(in, line); n++) {
+                    if (!line.empty() && line.back() == '\r') line.pop_back();   /* a CRLF file */
                     if (line.empty()) continue;
                     size_t tab = line.find('\t');
                     if (tab == string::npos || tab == 0 || tab + 1 == line.size() || line.find('\t', tab + 1) != string::npos)

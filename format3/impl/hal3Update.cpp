@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <functional>
 #include <set>
 #include <stdexcept>
@@ -251,6 +252,14 @@ struct ScratchDir {
     }
     vector<string> files;
 };
+
+/* A directory's entries on disk (best effort: an error leaves them to the system). */
+void syncDir(const string &dir) {
+    int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return;
+    fsync(fd);
+    close(fd);
+}
 }
 
 lmap_io *Update::openSource(const Source &s) {
@@ -540,6 +549,11 @@ void Update::renameSequences(const string &genome, const vector<pair<string, str
         auto it = at.find(r.first);
         if (it == at.end()) throw runtime_error("--renameSequences: " + genome + " has no sequence " + r.first);
         if (r.second.empty()) throw runtime_error("--renameSequences: an empty name for " + r.first);
+        /* names are fields in BED, MAF, FASTA headers and chrom.sizes, and a .2bit holds 255 bytes */
+        if (r.second.size() > 255) throw runtime_error("--renameSequences: the new name for " + r.first + " is over 255 characters");
+        for (unsigned char c : r.second)
+            if (c <= ' ' || c == 0x7f)
+                throw runtime_error("--renameSequences: the new name for " + r.first + " has a space or control character");
         next[it->second] = r.second;
     }
     set<string> seen;
@@ -829,8 +843,33 @@ void Update::writeInPlace() {
     /* what each member was in the input, to leave unchanged members alone */
     map<string, NamedFile> before;
     for (const NamedFile &f : _manifest.files()) before[f.path] = f;
+    map<string, const GenomeEntry *> oldEntry;
+    for (const GenomeEntry &e : _manifest.genomes) oldEntry[e.name] = &e;
     unique_ptr<PackWriter> w;
     if (_in->isPack()) w = PackWriter::update(_path);
+    /* Where members go.  A pack commits everything at once, and its members take their plain
+     * paths (finalManifest's).  A directory commits by renaming the manifest, so until then
+     * nothing the input names may change: a member kept as it is keeps its path, and a new
+     * file goes to its plain path if the input does not name it, else to
+     * genomes/<stem>~2<ext>, ~3, ...  ('~' is in no file stem, so these never meet another
+     * genome's paths.)  role: "hgn", "" for the DNA, or a member's role. */
+    auto keptPath = [&](const string &genome, const string &role, const string &plainPath) -> string {
+        if (w) return plainPath;
+        auto it = oldEntry.find(genome);
+        if (it == oldEntry.end()) return "";
+        if (role == "hgn") return it->second->hgnPath;
+        if (role.empty()) return it->second->dnaPath;
+        const MemberRef *mr = it->second->member(role);
+        return mr ? mr->path : "";
+    };
+    auto freshPath = [&](const string &plainPath) -> string {
+        if (w || !before.count(plainPath)) return plainPath;
+        const size_t dot = plainPath.rfind('.');   /* the extension's: a stem's dots come before it */
+        for (int k = 2;; k++) {
+            string p = plainPath.substr(0, dot) + "~" + to_string(k) + plainPath.substr(dot);
+            if (!before.count(p)) return p;
+        }
+    };
     vector<pair<string, string>> renames;   /* directory: temp file -> member path */
     auto put = [&](const string &member, lmap_io *io, uint64_t *bytes) -> uint32_t {
         if (w) {
@@ -838,19 +877,21 @@ void Update::writeInPlace() {
             return w->putIo(member, io);
         }
         string tmp = scratch.file(to_string(renames.size()) + ".new");
-        uint32_t c = copyToFile(io, tmp, bytes);
+        uint32_t c = copyToFile(io, tmp, bytes, true);
         renames.push_back({tmp, _path + "/" + member});
         return c;
     };
     /* a file that is only copied (DNA, members): as it is, under a new name, or anew --
-     * or, for a genome whose sequences are renamed, rewritten with the new names */
-    auto plain = [&](const Source &src, const string &path, uint64_t *bytes, uint32_t *crc, const string &role,
+     * or, for a genome whose sequences are renamed, rewritten with the new names.  path:
+     * its plain path, set to where it goes */
+    auto plain = [&](const Source &src, string &path, uint64_t *bytes, uint32_t *crc, const string &role,
                      const Node &n, const string &genome) {
         if (!n.seqNames.empty()) {
             string tmp = scratch.file(genomeFileStem(genome) + (role.empty() ? ".2bit" : memberExtension(role)));
             lmap_io *in = openSource(src);
             if (renameFile(in, role, n.seqNames, tmp, src.member)) {
                 in = lmap_io_open_file(tmp.c_str());
+                path = freshPath(path);
                 *crc = put(path, in, bytes);
                 lmap_io_close(in);
                 _log.push_back("rewrote the " + (role.empty() ? string("DNA") : role + " member") + " of " + genome);
@@ -859,9 +900,11 @@ void Update::writeInPlace() {
             lmap_io_close(in);
         }
         bool input = src.store == _in.get();
-        auto was = before.find(path);
+        const string keep = keptPath(genome, role, path);
+        auto was = before.find(keep);
         auto from = input ? before.find(src.member) : before.end();
-        if (input && src.member == path && was != before.end()) {
+        if (input && src.member == keep && was != before.end()) {
+            path = keep;
             *bytes = was->second.bytes;
             *crc = was->second.crc;
         } else if (w && from != before.end()) {
@@ -869,13 +912,12 @@ void Update::writeInPlace() {
             *bytes = from->second.bytes;
             *crc = from->second.crc;
         } else {
+            path = freshPath(path);
             lmap_io *io = openSource(src);
             *crc = put(path, io, bytes);
             lmap_io_close(io);
         }
     };
-    set<string> finalMembers{MANIFEST_NAME};
-    for (const NamedFile &f : m.files()) finalMembers.insert(f.path);
     for (GenomeEntry &e : m.genomes) {
         const Node &n = _nodes.at(e.name);
         LmapGuard f;
@@ -888,9 +930,11 @@ void Update::writeInPlace() {
         bool fit = !n.removeDupes && n.seqNames.empty() && !renamesParent(f.f, pnames) && !changesMeta(f.f, n.meta) &&
                    fits(f.f, e.name, e.parent);
         /* unchanged: the input's own member, under its own name, as it is */
-        auto was = before.find(e.hgnPath);
+        const string keep = keptPath(e.name, "hgn", e.hgnPath);
+        auto was = before.find(keep);
         auto from = before.find(n.hgn.member);
-        if (fit && n.hgn.store == _in.get() && n.hgn.member == e.hgnPath && was != before.end()) {
+        if (fit && n.hgn.store == _in.get() && n.hgn.member == keep && was != before.end()) {
+            e.hgnPath = keep;
             e.hgnBytes = was->second.bytes;
             e.hgnCrc = was->second.crc;
         } else if (w && fit && n.hgn.store == _in.get() && from != before.end()) {
@@ -909,12 +953,15 @@ void Update::writeInPlace() {
                 io = lmap_io_open_file(tmp.c_str());
                 _log.push_back("rewrote the genome file of " + e.name);
             }
+            e.hgnPath = freshPath(e.hgnPath);
             e.hgnCrc = put(e.hgnPath, io, &e.hgnBytes);
             lmap_io_close(io);
         }
         if (!e.dnaPath.empty()) plain(n.dna, e.dnaPath, &e.dnaBytes, &e.dnaCrc, "", n, e.name);
         for (MemberRef &mr : e.members) plain(n.members.at(mr.role), mr.path, &mr.bytes, &mr.crc, mr.role, n, e.name);
     }
+    set<string> finalMembers{MANIFEST_NAME};
+    for (const NamedFile &f : m.files()) finalMembers.insert(f.path);
     if (w) {
         for (const string &member : w->members())
             if (!finalMembers.count(member)) w->remove(member);
@@ -922,11 +969,24 @@ void Update::writeInPlace() {
         w->commit();
         return;
     }
-    /* a directory: new files into place, then the manifest, then what is no longer named */
-    for (auto &r : renames)
-        if (::rename(r.first.c_str(), r.second.c_str()) != 0)
-            throw runtime_error("cannot rename " + r.first + " to " + r.second + ": " + strerror(errno));
-    m.write(_path + "/" + MANIFEST_NAME);
+    /* A directory: the new files into place, under paths the input does not name (so the
+     * input is still whole), then the manifest -- its rename is the commit -- then what is no
+     * longer named, which includes what an interrupted update left.  A failure before the
+     * commit takes the new files away again. */
+    vector<string> placed;
+    try {
+        for (auto &r : renames) {
+            if (::rename(r.first.c_str(), r.second.c_str()) != 0)
+                throw runtime_error("cannot rename " + r.first + " to " + r.second + ": " + strerror(errno));
+            placed.push_back(r.second);
+        }
+        syncDir(_path + "/genomes");
+        m.write(_path + "/" + MANIFEST_NAME);
+    } catch (...) {
+        for (const string &f : placed) unlink(f.c_str());
+        throw;
+    }
+    syncDir(_path);
     for (const string &member : _in->members())
         if (!finalMembers.count(member)) unlink((_path + "/" + member).c_str());
 }

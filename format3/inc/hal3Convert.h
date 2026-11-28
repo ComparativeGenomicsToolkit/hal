@@ -35,12 +35,13 @@ struct GenomeConversion {
 GenomeConversion convertGenome(const hal::Alignment *alignment, const std::string &genomeName,
                                const std::string &genomesDir, const ConvertOptions &opts);
 
-/* Compare a converted genome's files, in store, with HAL: the sequence tables, then nSamples random
- * bases, each checked for its parent position and strand (or for having none) and
- * for its DNA.  Returns the number of mismatches, and describes the first few on
- * log. */
+/* Compare a converted genome's files, in store at hgnPath and dnaPath (empty: the DNA is
+ * not compared), with HAL: the sequence tables, then nSamples random bases, each checked
+ * for its parent position and strand (or for having none) and for its DNA.  Returns the
+ * number of mismatches, and describes the first few on log. */
 uint64_t checkGenome(const hal::Alignment *alignment, const std::string &genomeName, const Store &store,
-                     uint64_t nSamples, uint64_t seed, std::ostream &log);
+                     const std::string &hgnPath, const std::string &dnaPath, uint64_t nSamples, uint64_t seed,
+                     std::ostream &log);
 }
 
 #endif

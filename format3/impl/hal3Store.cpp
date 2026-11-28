@@ -578,7 +578,7 @@ uint64_t packAlignment(const string &in, const string &out) {
 }
 
 /* Copy an lmap_io to a file; returns the CRC-32 and sets *bytes. */
-uint32_t copyToFile(lmap_io *io, const string &path, uint64_t *bytes) {
+uint32_t copyToFile(lmap_io *io, const string &path, uint64_t *bytes, bool sync) {
     FILE *f = fopen(path.c_str(), "wb");
     if (!f) throw runtime_error("cannot write " + path + ": " + strerror(errno));
     int64_t n = lmap_io_size(io);
@@ -590,6 +590,7 @@ uint32_t copyToFile(lmap_io *io, const string &path, uint64_t *bytes) {
         good = lmap_pread(io, buf.data(), at, k) == 0 && fwrite(buf.data(), 1, (size_t)k, f) == (size_t)k;
         c = crc32(c, buf.data(), (uInt)k);
     }
+    if (sync && good) good = fflush(f) == 0 && fsync(fileno(f)) == 0;
     good = (fclose(f) == 0) && good;
     if (!good) throw runtime_error("cannot write " + path);
     *bytes = (uint64_t)n;

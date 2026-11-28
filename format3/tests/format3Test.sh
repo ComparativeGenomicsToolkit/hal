@@ -303,6 +303,17 @@ else
     check "halLiftover on it, with and without --noDupes, maps the bases hal liftover maps ($nl runs)" test $bad -eq 0
     refuses "--format other than hdf5 or mmap" "$BIN/hal" convert "$A" "$TMP/bx.hal" --format nope
     refuses "an existing HAL is not overwritten" "$BIN/hal" convert "$A" "$TMP/b7.hal"
+    # a failure leaves nothing that looks like a HAL file; --noDna both ways
+    rm -rf "$TMP/bb" "$TMP/bb.hal" "$TMP/bb.hal.convert-tmp"; cp -r "$A" "$TMP/bb"
+    rm "$TMP/bb/genomes/$(ls "$TMP/bb/genomes" | grep '\.2bit$' | tail -1)"
+    refuses "a missing .2bit fails the conversion to HAL" "$BIN/hal" convert "$TMP/bb" "$TMP/bb.hal"
+    check "... and leaves no output, nor its temporary file" sh -c "test ! -e '$TMP/bb.hal' && test ! -e '$TMP/bb.hal.convert-tmp'"
+    rm -rf "$TMP/bn.hal" "$TMP/bn" "$TMP/nd.hal"
+    check "--noDna to HAL: no DNA, valid, and back to format 3 with no .2bit" \
+        sh -c "'$BIN/hal' convert '$A' '$TMP/bn.hal' --noDna >/dev/null && '$BIN/halValidate' '$TMP/bn.hal' >/dev/null && '$BIN/hal' convert '$TMP/bn.hal' '$TMP/bn' --directory >/dev/null && ! ls '$TMP/bn/genomes' | grep -q '2bit'"
+    check "--noDna to format 3: checked (the DNA not), valid, no .2bit" \
+        sh -c "'$BIN/hal' convert '$TMP/r7.hdf5.hal' '$TMP/nd.hal' --noDna >/dev/null && '$BIN/hal' validate '$TMP/nd.hal' >/dev/null && ! '$BIN/hal' ls '$TMP/nd.hal' | grep -q '2bit'"
+    refuses "--threads is for converting to format 3" "$BIN/hal" convert "$A" "$TMP/bx.hal" --threads 2
 fi
 
 echo "hal maf against hal2maf:"
@@ -578,7 +589,8 @@ PYEOF
         sh -c "test \$(awk -F'\t' -v g='$dup.' 'index(\$3, g) == 1' '$TMP/d.cols' | wc -l) -gt 0 && awk -F'\t' -v g='$dup.' 'index(\$3, g) != 1' '$TMP/d.cols' | cmp -s - '$TMP/s.cols'"
 
     # --global: hal2maf --global's columns -- every column with a leaf base, the same
-    # bases in it -- and every leaf base once; with --noAncestors, the leaves' bases
+    # bases in it -- and every leaf base once; hal2maf --global --noAncestors's leaf
+    # columns are --universal --leafInsertions's (hal maf --global --noAncestors is refused)
     cat >"$TMP/gcols.py" <<'PYEOF'
 import sys, collections, gzip
 # Columns of a MAF as sets of (sequence, forward position), counted, restricted to those
@@ -624,9 +636,10 @@ PYEOF
     check "--global: hal2maf --global's columns with a leaf base, and its leaf bases" \
         sh -c "test \"\$(python3 '$TMP/gcols.py' '$TMP/g.hal.maf' '$TMP/g.maf' '$gl')\" = same"
     "$BIN/hal2maf" "$H" "$TMP/g.hal.maf" --global --noAncestors 2>/dev/null
-    "$BIN/hal" maf "$A" "$TMP/g.maf" --global --noAncestors 2>/dev/null
-    check "--global --noAncestors: hal2maf's columns of leaf bases" \
+    "$BIN/hal" maf "$A" "$TMP/g.maf" --universal --leafInsertions 2>/dev/null
+    check "--universal --leafInsertions: hal2maf --global --noAncestors's columns of leaf bases" \
         sh -c "test \"\$(python3 '$TMP/gcols.py' '$TMP/g.hal.maf' '$TMP/g.maf' '$gl' leafonly)\" = same"
+    refuses "--global --noAncestors is refused" "$BIN/hal" maf "$A" "$TMP/g.maf" --global --noAncestors
     # --minBlockLen: off at 0 (the default); on, more cuts, the same columns (this
     # alignment's blocks are a few columns wide, so a small width cuts)
     "$BIN/hal" maf "$A" "$TMP/m0.maf" --refGenome "$leaf" 2>/dev/null
@@ -1665,8 +1678,8 @@ swap="--rename $l1=T --rename $l2=$l1 --rename T=$l2"
 "$BIN/hal" update --inPlace "$TMP/u.swap.hal" $swap >/dev/null 2>&1
 "$BIN/hal" update --inPlace "$TMP/u2" $swap >/dev/null 2>&1
 "$BIN/hal" unpack "$TMP/u.swap.hal" "$TMP/u1" >/dev/null 2>&1
-check "--inPlace swap of two names: valid, and the single file equals the directory" \
-    sh -c "'$BIN/hal' validate '$TMP/u.swap.hal' && diff -r '$TMP/u1' '$TMP/u2'"
+check "--inPlace swap of two names: valid, and the single file equals the directory (whose copies take new names)" \
+    sh -c "'$BIN/hal' validate '$TMP/u.swap.hal' && '$BIN/hal' validate '$TMP/u2' >/dev/null && sed 's/~[0-9]*\\././g' '$TMP/u2/manifest' | cmp -s - '$TMP/u1/manifest'"
 refuses "removing an ancestor but not its children is refused" "$BIN/hal" update "$P" "$TMP/u.bad.hal" --remove "$mid"
 check "... and writes nothing" test ! -e "$TMP/u.bad.hal"
 refuses "grafting genomes that are already there is refused" "$BIN/hal" update "$P" "$TMP/u.bad.hal" --graft "$TMP/u.sub.hal"
@@ -1757,6 +1770,40 @@ cp "$TMP/u.ren.hal" "$TMP/u.ren2.hal"
 rm -rf "$TMP/u1" "$TMP/u2"; "$BIN/hal" unpack "$P" "$TMP/u1" >/dev/null 2>&1; "$BIN/hal" unpack "$TMP/u.ren2.hal" "$TMP/u2" >/dev/null 2>&1
 check "--renameSequence and back, in place: every file as it was" diff -r "$TMP/u1" "$TMP/u2"
 refuses "--renameSequence of a sequence the genome does not have" "$BIN/hal" update "$P" "$TMP/u.bad.hal" --renameSequence "$mid:nosuchseq=x"
+refuses "a new sequence name with a space is refused" "$BIN/hal" update "$P" "$TMP/u.bad.hal" --renameSequence "$mid:$rq=a b"
+printf '%s\tcrlf.%s\r\n' "$rq" "$rq" >"$TMP/u.crlf.tsv"
+"$BIN/hal" update "$P" "$TMP/u.crlf.hal" --renameSequences "$mid:$TMP/u.crlf.tsv" >/dev/null 2>&1
+check "--renameSequences reads a CRLF file (the new name without the CR)" \
+    sh -c "'$BIN/hal' stats '$TMP/u.crlf.hal' --sequences '$mid' | tr ',' '\n' | grep -qx 'crlf.$rq'"
+# --inPlace on a directory commits by renaming the manifest: the files it rewrites go to
+# names the old manifest does not use (G~2.hgn), so a failure at any step before leaves
+# the directory as it was, and a later update clears what an interrupted one left
+rm -rf "$TMP/u3" "$TMP/u3.orig" "$TMP/u3.update-tmp" "$TMP/u4"; cp -r "$D" "$TMP/u3.orig"; cp -r "$D" "$TMP/u3"
+ren="$mid:$rq=renamed.$rq"
+mkdir "$TMP/u3/manifest.partial"
+refuses "--inPlace on a directory whose manifest cannot be written" "$BIN/hal" update --inPlace "$TMP/u3" --renameSequence "$ren"
+rmdir "$TMP/u3/manifest.partial"
+check "... leaves it as it was, and nothing behind" sh -c "diff -r '$TMP/u3' '$TMP/u3.orig' && test ! -e '$TMP/u3.update-tmp'"
+if strace -f -o /dev/null true 2>/dev/null; then
+    bad=""; okAt=0
+    for n in $(seq 1 40); do
+        rm -rf "$TMP/u3"; cp -r "$TMP/u3.orig" "$TMP/u3"
+        if strace -f -o /dev/null -e trace=rename,renameat,renameat2 -e inject=rename,renameat,renameat2:error=EIO:when=$n \
+            "$BIN/hal" update --inPlace "$TMP/u3" --renameSequence "$ren" >/dev/null 2>&1; then okAt=$n; break; fi
+        { diff -r "$TMP/u3" "$TMP/u3.orig" >/dev/null && test ! -e "$TMP/u3.update-tmp"; } || bad="$bad $n"
+    done
+    check "... and so does a failure of any one of its $((okAt - 1)) renames (strace)" test -z "$bad" -a "$okAt" -gt 1
+else
+    echo "  (no strace: failing each rename is not tested)"
+fi
+rm -rf "$TMP/u3"; cp -r "$TMP/u3.orig" "$TMP/u3"
+echo junk >"$TMP/u3/genomes/$mid~3.hgn"   # as an interrupted update can leave
+"$BIN/hal" update --inPlace "$TMP/u3" --renameSequence "$ren" >/dev/null 2>&1
+"$BIN/hal" unpack "$TMP/u.ren.hal" "$TMP/u4" >/dev/null 2>&1
+check "... once done: valid, nothing left over, rewritten files under new names, else the new file's manifest" \
+    bash -c "'$BIN/hal' validate '$TMP/u3' >/dev/null && ls '$TMP/u3/genomes' | grep -q '~2\\.' && ! ls '$TMP/u3/genomes' | grep -q '~3\\.' && sed 's/~[0-9]*\\././g' '$TMP/u3/manifest' | cmp -s - '$TMP/u4/manifest'"
+"$BIN/hal" update --inPlace "$TMP/u3" --renameSequence "$mid:renamed.$rq=$rq" >/dev/null 2>&1
+check "... and renamed back, every file as it was, under its own name" diff -r "$TMP/u3" "$TMP/u3.orig"
 
 echo "ancestral likelihoods:"
 # Independent check: in a hal maf column where every genome has at most one row, the
