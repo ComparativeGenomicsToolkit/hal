@@ -2,15 +2,19 @@
  * HAL format 3: changing an alignment's genomes.  See hal3Update.h.
  */
 #include "hal3Update.h"
+#include "hal3/hal3Writer.h"
 #include "hal3Liftover.h"
 #include "hal3Likelihood.h"
+#include "hal3Walk.h"
 #include "liftmap.h"
 #include "twobit64.h"
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <functional>
 #include <set>
@@ -86,6 +90,31 @@ bool renamesParent(lmap_file *f, const map<string, string> &m) {
     return false;
 }
 
+/* A .2bit at out holding the sequences of each of ins in turn, every base and mask as it
+ * was, named names (one per sequence, in that order).  flags: tb_writer_open's. */
+void writeDna(const vector<tb_file *> &ins, const vector<string> &names, const string &out, int flags, const string &what) {
+    vector<const char *> p;
+    for (const string &n : names) p.push_back(n.c_str());
+    tb_writer *w = tb_writer_open(out.c_str(), p.data(), (uint32_t)p.size(), flags);
+    if (!w) throw runtime_error("cannot write " + out + ": " + strerror(errno));
+    vector<char> buf((size_t)1 << 24);
+    bool ok = true;
+    size_t written = 0;
+    for (tb_file *t : ins)
+        for (uint32_t i = 0; ok && i < tb_n_seqs(t); i++, written++) {
+            const int64_t len = tb_length(t, i);
+            ok = len >= 0 && tb_writer_begin(w) == 0;
+            for (int64_t at = 0; ok && at < len; at += (int64_t)buf.size()) {
+                const int64_t k = min<int64_t>((int64_t)buf.size(), len - at);
+                ok = tb_fetch(t, i, at, at + k, buf.data(), 0) == 0 && tb_writer_append(w, buf.data(), (size_t)k) == 0;
+            }
+            ok = ok && tb_writer_end(w) == 0;
+        }
+    ok = ok && written == names.size();
+    char err[256] = "";
+    if (tb_writer_close(w, err, sizeof err) != 0 || !ok) throw runtime_error("cannot rewrite " + what + (*err ? string(": ") + err : ""));
+}
+
 /* A copy of the .2bit in (closed) at out with its sequences renamed by m: every base and
  * mask as it was, in the same version of the format. */
 void renameDna(lmap_io *in, const map<string, string> &m, const string &out, const string &what) {
@@ -96,23 +125,7 @@ void renameDna(lmap_io *in, const map<string, string> &m, const string &out, con
     }
     vector<string> names;
     for (uint32_t i = 0; i < tb_n_seqs(t.get()); i++) names.push_back(renamed(m, tb_name(t.get(), i)));
-    vector<const char *> p;
-    for (const string &n : names) p.push_back(n.c_str());
-    tb_writer *w = tb_writer_open(out.c_str(), p.data(), (uint32_t)p.size(), tb_version(t.get()) == 0 ? TB_WRITE_V0 : 0);
-    if (!w) throw runtime_error("cannot write " + out + ": " + strerror(errno));
-    vector<char> buf((size_t)1 << 24);
-    bool ok = true;
-    for (uint32_t i = 0; ok && i < names.size(); i++) {
-        const int64_t len = tb_length(t.get(), i);
-        ok = len >= 0 && tb_writer_begin(w) == 0;
-        for (int64_t at = 0; ok && at < len; at += (int64_t)buf.size()) {
-            const int64_t k = min<int64_t>((int64_t)buf.size(), len - at);
-            ok = tb_fetch(t.get(), i, at, at + k, buf.data(), 0) == 0 && tb_writer_append(w, buf.data(), (size_t)k) == 0;
-        }
-        ok = ok && tb_writer_end(w) == 0;
-    }
-    char err[256] = "";
-    if (tb_writer_close(w, err, sizeof err) != 0 || !ok) throw runtime_error("cannot rewrite " + what + (*err ? string(": ") + err : ""));
+    writeDna({t.get()}, names, out, tb_version(t.get()) == 0 ? TB_WRITE_V0 : 0, what);
 }
 
 /* A genome's .2bit (role "") or likelihoods anew at tmp, its sequences renamed by m;
@@ -137,16 +150,21 @@ bool changesMeta(lmap_file *f, const MetaEdits &edits) {
     return false;
 }
 
-/* A copy of genome file src for genome `name` with parent `parent`: the names in its
- * metadata changed, and for the root ("" parent) its branch dropped.  runs: the branch's
- * runs instead of src's, in child order.  edits: changes to its hal.meta.* keys.
- * aNames, bNames: its own sequences' and its parent's renamed. */
-void rewriteHgn(lmap_file *src, const string &name, const string &parent, const string &out,
-                const vector<lmap_hit> *runs = nullptr, const MetaEdits *edits = nullptr,
-                const map<string, string> *aNames = nullptr, const map<string, string> *bNames = nullptr) {
-    static const map<string, string> none;
-    if (!aNames) aNames = &none;
-    if (!bNames) bNames = &none;
+/* Where runs of a genome file being written come from: the branch of genome file `file`
+ * (or `runs` instead, in child order), its sequences numbered from aOffset in the new
+ * file and its parent's from bOffset. */
+struct HgnPart {
+    lmap_file *file;
+    const vector<lmap_hit> *runs;
+    uint32_t aOffset, bOffset;
+};
+
+/* A genome file at out for genome `name` with parent `parent` ("" for the root, which
+ * gets no parent sequences and no runs): sequences aTable, its parent's bTable, and the
+ * runs of each part in turn, which must come in child order.  Its metadata: metaSrc's
+ * but for the names, with edits to its hal.meta.* keys. */
+void writeHgn(lmap_file *metaSrc, const string &name, const string &parent, const string &out, const SeqTable &aTable,
+              const SeqTable &bTable, const vector<HgnPart> &parts, const MetaEdits *edits) {
     lmap_builder *b = lmap_builder_open(out.c_str(), HGN_PROFILE, 0, nullptr);
     if (!b) throw runtime_error("cannot write " + out);
     auto ok = [&](int rc) {
@@ -159,9 +177,9 @@ void rewriteHgn(lmap_file *src, const string &name, const string &parent, const 
     ok(lmap_builder_set_params(b, 8192, 1000000, LMAP_CODEC_DEFLATE));
     ok(lmap_builder_set_order(b, LMAP_ORDER_A));
     ok(lmap_builder_set_presorted(b, 1));
-    for (uint32_t i = 0; i < lmap_meta_count(src); i++) {
+    for (uint32_t i = 0; i < lmap_meta_count(metaSrc); i++) {
         const char *k, *v;
-        if (lmap_meta_at(src, i, &k, &v) != 0) continue;
+        if (lmap_meta_at(metaSrc, i, &k, &v) != 0) continue;
         string key = k;
         if (key == "hal.genome" || key == "hal.parent" || key == "axis.a" || key == "axis.b") continue;
         if (edits && key.compare(0, 9, "hal.meta.") == 0 && edits->count(key.substr(9))) continue;
@@ -176,33 +194,44 @@ void rewriteHgn(lmap_file *src, const string &name, const string &parent, const 
         ok(lmap_builder_set_meta(b, "axis.b", ("genome " + parent).c_str()));
         ok(lmap_builder_set_meta(b, "hal.parent", parent.c_str()));
     }
-    for (uint32_t i = 0; i < lmap_n_members(src, 0); i++) {
-        const lmap_member *m = lmap_member_at(src, 0, i);
-        ok(lmap_builder_add_member(b, 0, renamed(*aNames, m->name).c_str(), m->length));
-    }
+    for (const auto &s : aTable) ok(lmap_builder_add_member(b, 0, s.first.c_str(), (uint64_t)s.second));
     if (!parent.empty()) {
-        for (uint32_t i = 0; i < lmap_n_members(src, 1); i++) {
-            const lmap_member *m = lmap_member_at(src, 1, i);
-            ok(lmap_builder_add_member(b, 1, renamed(*bNames, m->name).c_str(), m->length));
-        }
-        if (runs)
-            for (const lmap_hit &h : *runs) ok(lmap_builder_add_run(b, h.a_member, h.b_member, h.a, h.b, h.len, h.strand));
-        for (uint32_t i = 0; !runs && i < lmap_n_members(src, 0); i++) {
-            lmap_cursor *c = lmap_cursor_open(src, 0, i, nullptr, 0, 0);
-            if (!c) ok(-1);
-            lmap_hit h;
-            int rc = lmap_cursor_seek(c, 0, (int64_t)lmap_member_at(src, 0, i)->length);
-            while (rc == 0 && (rc = lmap_cursor_next(c, &h)) == 1) {
-                rc = lmap_builder_add_run(b, h.a_member, h.b_member, h.a, h.b, h.len, h.strand);
-                if (rc < 0) break;
-                rc = 0;
+        for (const auto &s : bTable) ok(lmap_builder_add_member(b, 1, s.first.c_str(), (uint64_t)s.second));
+        for (const HgnPart &p : parts) {
+            if (p.runs) {
+                for (const lmap_hit &h : *p.runs)
+                    ok(lmap_builder_add_run(b, h.a_member + p.aOffset, h.b_member + p.bOffset, h.a, h.b, h.len, h.strand));
+                continue;
             }
-            lmap_cursor_close(c);
-            ok(rc);
+            for (uint32_t i = 0; i < lmap_n_members(p.file, 0); i++) {
+                lmap_cursor *c = lmap_cursor_open(p.file, 0, i, nullptr, 0, 0);
+                if (!c) ok(-1);
+                lmap_hit h;
+                int rc = lmap_cursor_seek(c, 0, (int64_t)lmap_member_at(p.file, 0, i)->length);
+                while (rc == 0 && (rc = lmap_cursor_next(c, &h)) == 1) {
+                    rc = lmap_builder_add_run(b, h.a_member + p.aOffset, h.b_member + p.bOffset, h.a, h.b, h.len, h.strand);
+                    if (rc < 0) break;
+                    rc = 0;
+                }
+                lmap_cursor_close(c);
+                ok(rc);
+            }
         }
     }
     lmap_build_stats st;
     if (lmap_builder_close(b, &st) != 0) throw runtime_error(out + ": " + st.error);
+}
+
+/* A copy of genome file src for genome `name` with parent `parent`: the names in its
+ * metadata changed, and for the root ("" parent) its branch dropped.  runs: the branch's
+ * runs instead of src's, in child order.  edits: changes to its hal.meta.* keys.
+ * aNames, bNames: its own sequences' and its parent's renamed. */
+void rewriteHgn(lmap_file *src, const string &name, const string &parent, const string &out,
+                const vector<lmap_hit> *runs = nullptr, const MetaEdits *edits = nullptr,
+                const map<string, string> *aNames = nullptr, const map<string, string> *bNames = nullptr) {
+    writeHgn(src, name, parent, out, renamed(table(src, 0), aNames ? *aNames : NO_RENAMES),
+             parent.empty() ? SeqTable() : renamed(table(src, 1), bNames ? *bNames : NO_RENAMES), {HgnPart{src, runs, 0, 0}},
+             edits);
 }
 
 /* The runs of genome file f's branch, only the canonical copy of each parent base (see
@@ -989,5 +1018,326 @@ void Update::writeInPlace() {
     syncDir(_path);
     for (const string &member : _in->members())
         if (!finalMembers.count(member)) unlink((_path + "/" + member).c_str());
+}
+
+/* ---------------------------------------------------------------- union */
+
+namespace {
+
+/* A genome of a union, as one input holds it: its entry, its sequences as that input
+ * names them, and where they start among the result's. */
+struct UnionPart {
+    size_t input;
+    const GenomeEntry *e;
+    SeqTable seqs;
+    uint32_t offset;
+};
+
+struct UnionGenome {
+    string name, parent;
+    double branchLength = -1;
+    bool dna = false;
+    vector<string> children;
+    vector<UnionPart> parts;   /* in input order */
+    SeqTable seqs;             /* the result's */
+
+    const UnionPart *part(size_t input) const {
+        for (const UnionPart &p : parts)
+            if (p.input == input) return &p;
+        return nullptr;
+    }
+};
+
+/* What a genome's files came to. */
+struct UnionFiles {
+    string hgnFile, dnaFile;
+    uint64_t hgnBytes = 0, dnaBytes = 0;
+    uint32_t hgnCrc = 0, dnaCrc = 0;
+    vector<string> log;
+};
+
+/* genome file f's own metadata: its hal.meta.* keys */
+map<string, string> genomeMeta(lmap_file *f) {
+    map<string, string> m;
+    for (uint32_t i = 0; i < lmap_meta_count(f); i++) {
+        const char *k, *v;
+        if (lmap_meta_at(f, i, &k, &v) == 0 && strncmp(k, "hal.meta.", 9) == 0) m[k + 9] = v;
+    }
+    return m;
+}
+
+/* Remove every file in dir, then dir (best effort). */
+void removeFlatDir(const string &dir) {
+    if (DIR *d = opendir(dir.c_str())) {
+        while (struct dirent *de = readdir(d))
+            if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0) unlink((dir + "/" + de->d_name).c_str());
+        closedir(d);
+    }
+    rmdir(dir.c_str());
+}
+}
+
+vector<string> unionAlignments(const vector<string> &inputs, const string &out, const UnionOptions &opts) {
+    if (inputs.empty()) throw runtime_error("nothing to join");
+    struct stat sb;
+    if (stat(out.c_str(), &sb) == 0) throw runtime_error(out + " already exists");
+    vector<unique_ptr<Store>> stores;
+    vector<Manifest> manifests;
+    for (const string &p : inputs) {
+        stores.push_back(Store::open(p));
+        manifests.push_back(Manifest::parse(stores.back()->read(MANIFEST_NAME), p));
+        if (manifests.back().genomes.empty()) throw runtime_error(p + " has no genomes");
+    }
+    const set<string> exclude(opts.exclude.begin(), opts.exclude.end());
+    const int threads = max(1, opts.threads);
+    vector<string> log;
+    auto nameOr = [](const string &s) { return s.empty() ? string("none") : s; };
+
+    /* the tree: every genome but the excluded, under the parent it has wherever it is */
+    map<string, UnionGenome> genomes;
+    const string root = manifests[0].genomes[0].name;
+    if (exclude.count(root)) throw runtime_error("cannot leave out the root, " + root);
+    set<string> left;
+    for (size_t i = 0; i < manifests.size(); i++) {
+        const Manifest &m = manifests[i];
+        if (m.genomes[0].name != root)
+            throw runtime_error("the roots differ: " + root + " in " + inputs[0] + ", " + m.genomes[0].name + " in " + inputs[i]);
+        set<string> parents;
+        for (const GenomeEntry &e : m.genomes) parents.insert(e.parent);
+        for (const GenomeEntry &e : m.genomes) {   /* a preorder: every genome after its parent */
+            if (exclude.count(e.name)) {
+                if (parents.count(e.name)) throw runtime_error("cannot leave out " + e.name + ": it has children in " + inputs[i]);
+                left.insert(e.name);
+                continue;
+            }
+            if (!e.members.empty())
+                throw runtime_error("genome " + e.name + " of " + inputs[i] + " has a " + e.members[0].role +
+                                    " member, which a union does not carry");
+            auto it = genomes.find(e.name);
+            if (it == genomes.end()) {
+                UnionGenome g;
+                g.name = e.name;
+                g.parent = e.parent;
+                g.branchLength = e.branchLength;
+                g.dna = !e.dnaPath.empty();
+                if (!e.parent.empty()) genomes.at(e.parent).children.push_back(e.name);
+                it = genomes.emplace(e.name, g).first;
+            } else if (it->second.parent != e.parent) {
+                throw runtime_error("genome " + e.name + "'s parent is " + nameOr(it->second.parent) + " in " +
+                                    inputs[it->second.parts[0].input] + ", " + nameOr(e.parent) + " in " + inputs[i]);
+            } else if (it->second.dna != !e.dnaPath.empty()) {
+                throw runtime_error("genome " + e.name + " has DNA in some inputs and not in others");
+            }
+            it->second.parts.push_back(UnionPart{i, &e, SeqTable(), 0});
+        }
+    }
+    for (const string &x : exclude)
+        if (!left.count(x)) throw runtime_error("there is no genome " + x + " to leave out");
+
+    /* each genome's sequences: each input's in turn, a genome with children's renamed NAME_i */
+    vector<UnionGenome *> all;
+    for (auto &kv : genomes) all.push_back(&kv.second);
+    parallelEach(all.size(), threads, [&](size_t k, int) {
+        UnionGenome &g = *all[k];
+        const bool internal = !g.children.empty();
+        map<string, size_t> from;   /* a sequence's name in the result -> the input it is from */
+        for (UnionPart &p : g.parts) {
+            LmapGuard f;
+            f.f = openHgn(*stores[p.input], p.e->hgnPath);
+            p.seqs = table(f.f, 0);
+            p.offset = (uint32_t)g.seqs.size();
+            for (auto s : p.seqs) {
+                if (internal) s.first += "_" + to_string(p.input);
+                auto d = from.emplace(s.first, p.input);
+                if (!d.second)
+                    throw runtime_error("genome " + g.name + " has a sequence " + s.first + " in both " + inputs[d.first->second] +
+                                        " and " + inputs[p.input]);
+                g.seqs.push_back(s);
+            }
+            if (g.seqs.size() > UINT32_MAX) throw runtime_error("genome " + g.name + " would have too many sequences");
+        }
+    });
+
+    /* the manifest: the tree in preorder, children in order of first appearance */
+    Manifest m;
+    vector<const UnionGenome *> order;
+    function<string(const UnionGenome &)> walk = [&](const UnionGenome &g) -> string {
+        order.push_back(&g);
+        string s;
+        if (!g.children.empty()) {
+            s = "(";
+            for (size_t k = 0; k < g.children.size(); k++) s += (k ? "," : "") + walk(genomes.at(g.children[k]));
+            s += ")";
+        }
+        s += quoteNewick(g.name);
+        if (!g.parent.empty() && g.branchLength >= 0) s += ":" + fmtLength(g.branchLength);
+        return s;
+    };
+    m.newick = walk(genomes.at(root)) + ";";
+    set<string> keys;
+    for (const Manifest &x : manifests)
+        for (auto &kv : x.meta) keys.insert(kv.first);
+    for (const string &k : keys) {
+        auto first = manifests[0].meta.find(k);
+        bool same = first != manifests[0].meta.end();
+        for (size_t i = 1; same && i < manifests.size(); i++) {
+            auto f = manifests[i].meta.find(k);
+            same = f != manifests[i].meta.end() && f->second == first->second;
+        }
+        if (same) m.meta[k] = first->second;
+        else if (!opts.meta.count(k)) log.push_back("alignment metadata " + k + " differs between the inputs: left out");
+    }
+    for (auto &kv : opts.meta) m.meta[kv.first] = kv.second;
+    uint64_t sequences = 0;
+    for (const UnionGenome *g : order) {
+        GenomeEntry e;
+        e.name = g->name;
+        e.parent = g->parent;
+        e.branchLength = g->parent.empty() ? -1 : g->branchLength;
+        e.numSequences = g->seqs.size();
+        for (auto &s : g->seqs) e.length += (uint64_t)s.second;
+        const string stem = "genomes/" + genomeFileStem(g->name);
+        e.hgnPath = stem + ".hgn";
+        if (g->dna) e.dnaPath = stem + ".2bit";
+        m.genomes.push_back(e);
+        sequences += e.numSequences;
+    }
+
+    /* the files, genome by genome on threads: into the result's genomes/ for a directory;
+     * for a pack, into a scratch directory beside it, then into the pack in order */
+    string dir, scratch;   /* scratch: set once this call has made it */
+    bool madeOut = false;  /* a directory result: this call made out */
+    unique_ptr<PackWriter> w;
+    try {
+        if (opts.directory) {
+            if (mkdir(out.c_str(), 0777) != 0) throw runtime_error("cannot create " + out + ": " + strerror(errno));
+            madeOut = true;
+            dir = out + "/genomes";
+            if (mkdir(dir.c_str(), 0777) != 0) throw runtime_error("cannot create " + dir + ": " + strerror(errno));
+        } else {
+            const string s = out + ".union-tmp";
+            if (mkdir(s.c_str(), 0777) != 0)
+                throw runtime_error("cannot create " + s + (errno == EEXIST ? " (left by an interrupted union? remove it)" : ""));
+            scratch = dir = s;
+            w = PackWriter::create(out);
+        }
+        auto produce = [&](size_t k, int) -> UnionFiles {
+            const UnionGenome &g = *order[k];
+            const UnionGenome *parent = g.parent.empty() ? nullptr : &genomes.at(g.parent);
+            UnionFiles r;
+            const string stem = dir + "/" + genomeFileStem(g.name);
+            r.hgnFile = stem + ".hgn";
+            /* the runs of every input's branch, its sequences and its parent's offset */
+            vector<unique_ptr<lmap_file, void (*)(lmap_file *)>> files;
+            vector<HgnPart> parts;
+            map<string, string> meta0;
+            MetaEdits edits;
+            for (const UnionPart &p : g.parts) {
+                files.emplace_back(openHgn(*stores[p.input], p.e->hgnPath), lmap_close);
+                uint32_t bOffset = 0;
+                if (parent) {
+                    const UnionPart *pp = parent->part(p.input);
+                    if (!pp) throw runtime_error("genome " + g.name + " is in " + inputs[p.input] + " but its parent is not");
+                    bOffset = pp->offset;
+                }
+                parts.push_back(HgnPart{files.back().get(), nullptr, p.offset, bOffset});
+                /* the genome's metadata: keys that differ between inputs are left out */
+                map<string, string> mm = genomeMeta(files.back().get());
+                if (parts.size() == 1) {
+                    meta0 = mm;
+                    continue;
+                }
+                for (auto &kv : meta0)
+                    if (!mm.count(kv.first) || mm[kv.first] != kv.second) edits[kv.first] = {false, ""};
+                for (auto &kv : mm)
+                    if (!meta0.count(kv.first)) edits[kv.first] = {false, ""};
+            }
+            for (auto &kv : edits) r.log.push_back("genome " + g.name + ": metadata " + kv.first + " differs between the inputs: left out");
+            writeHgn(parts[0].file, g.name, g.parent, r.hgnFile, g.seqs, parent ? parent->seqs : SeqTable(), parts, &edits);
+            if (g.dna) {
+                r.dnaFile = stem + ".2bit";
+                vector<unique_ptr<tb_file, void (*)(tb_file *)>> dnas;
+                vector<tb_file *> ins;
+                for (const UnionPart &p : g.parts) {
+                    lmap_io *io = stores[p.input]->openMember(p.e->dnaPath);
+                    tb_file *t = tb_open_io(io, 1);
+                    if (!t) {
+                        lmap_io_close(io);
+                        throw runtime_error("cannot read " + p.e->dnaPath + " of " + inputs[p.input]);
+                    }
+                    dnas.emplace_back(t, tb_close);
+                    ins.push_back(t);
+                    bool same = tb_n_seqs(t) == p.seqs.size();
+                    for (uint32_t j = 0; same && j < p.seqs.size(); j++)
+                        same = p.seqs[j].first == tb_name(t, j) && tb_length(t, j) == p.seqs[j].second;
+                    if (!same) throw runtime_error("genome " + g.name + " of " + inputs[p.input] + ": its DNA does not match its sequences");
+                }
+                vector<string> names;
+                for (auto &s : g.seqs) names.push_back(s.first);
+                writeDna(ins, names, r.dnaFile, 0, "the DNA of " + g.name);
+            }
+            if (!w) {
+                r.hgnCrc = fileCrc32(r.hgnFile, &r.hgnBytes);
+                if (g.dna) r.dnaCrc = fileCrc32(r.dnaFile, &r.dnaBytes);
+            }
+            return r;
+        };
+        auto consume = [&](size_t k, UnionFiles &r) {
+            GenomeEntry &e = m.genomes[k];
+            if (w) {
+                auto put = [&](const string &member, const string &file, uint64_t *bytes) {
+                    struct stat fs;
+                    if (stat(file.c_str(), &fs) != 0) throw runtime_error("cannot read " + file);
+                    *bytes = (uint64_t)fs.st_size;
+                    uint32_t c = w->putFile(member, file);
+                    unlink(file.c_str());
+                    return c;
+                };
+                e.hgnCrc = put(e.hgnPath, r.hgnFile, &e.hgnBytes);
+                if (!e.dnaPath.empty()) e.dnaCrc = put(e.dnaPath, r.dnaFile, &e.dnaBytes);
+            } else {
+                e.hgnBytes = r.hgnBytes;
+                e.hgnCrc = r.hgnCrc;
+                e.dnaBytes = r.dnaBytes;
+                e.dnaCrc = r.dnaCrc;
+            }
+            log.insert(log.end(), r.log.begin(), r.log.end());
+        };
+        orderedParallel<UnionFiles>(m.genomes.size(), threads, produce, consume);
+        if (w) {
+            w->putBytes(MANIFEST_NAME, m.text());
+            w->commit();
+            rmdir(scratch.c_str());
+        } else {
+            m.write(out + "/" + MANIFEST_NAME);
+        }
+        api::ValidateOptions vo;
+        vo.checksums = false;
+        vo.deep = false;
+        vector<string> problems = api::validate(out, vo);
+        if (!problems.empty()) {
+            string s;
+            for (size_t i = 0; i < problems.size() && i < 5; i++) s += "; " + problems[i];
+            throw runtime_error("the union has " + to_string(problems.size()) + " problems" + s);
+        }
+    } catch (...) {
+        const bool packMade = w != nullptr;   /* out did not exist before this call made the pack */
+        w.reset();
+        if (madeOut) {
+            unlink((out + "/" + MANIFEST_NAME).c_str());
+            removeFlatDir(out + "/genomes");
+            rmdir(out.c_str());
+        }
+        if (!scratch.empty()) removeFlatDir(scratch);
+        if (packMade) {
+            unlink(out.c_str());
+            unlink((out + ".partial").c_str());
+        }
+        throw;
+    }
+    log.push_back("joined " + to_string(inputs.size()) + " alignments: " + to_string(m.genomes.size()) + " genomes, " +
+                  to_string(sequences) + " sequences" +
+                  (left.empty() ? string() : ", leaving out " + to_string(left.size()) + " genome" + (left.size() > 1 ? "s" : "")));
+    return log;
 }
 }

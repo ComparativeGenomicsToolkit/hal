@@ -137,6 +137,30 @@ class Update {
     std::string newick() const;
     Manifest finalManifest() const;
 };
+
+/* The union of alignments that share a tree but hold different sequences of its genomes:
+ * Minigraph-Cactus's chromosomes, each a star of the same root and haplotypes (as
+ * halMergeChroms joins them).  Each input's root has the same name, and a genome has the
+ * same parent in every input that holds it; the result holds every genome of any input
+ * but those left out, which must be leaves.  The tree: genomes and children in order of
+ * first appearance, with the branch lengths of the input a genome first appears in.
+ *
+ * A genome's sequences are each input's in turn, in input order.  A genome with children
+ * (every chromosome's root has the same sequence names) has its sequences renamed
+ * NAME_i, i the input's position from 0, as halMergeChroms does; any other genome's must
+ * not repeat between inputs.  Every genome's .hgn and .2bit are written anew, the runs and
+ * bases as they were; its metadata is the first input's, less keys that differ between
+ * inputs, and so is the alignment's (then meta over it).  Genomes with other members
+ * (likelihoods) are refused.  Genomes are written on `threads` threads; the result is
+ * validated, and nothing is left at out on failure.  Returns what it did, one line each. */
+struct UnionOptions {
+    std::vector<std::string> exclude;            /* leaves left out of every input */
+    std::map<std::string, std::string> meta;     /* alignment metadata, over the inputs' */
+    bool directory = false;                      /* a directory, else a pack */
+    int threads = 1;
+};
+std::vector<std::string> unionAlignments(const std::vector<std::string> &inputs, const std::string &out,
+                                         const UnionOptions &opts = UnionOptions());
 }
 
 #endif

@@ -2290,6 +2290,50 @@ refuses "hal merge refuses fragments whose metadata disagree" "$BIN/hal" merge "
 check "... but --meta settles the key" \
     sh -c "'$BIN/hal' merge '$TMP/mgx' '$TMP/fr_m1' '$TMP/fr_m2' --meta JOB=all 2>/dev/null && '$BIN/hal' stats '$TMP/mgx' --metaData | grep -q 'JOB.*all'"
 rm -rf "$TMP/mgx"
+# hal merge --union: alignments of one tree holding different sequences of its genomes, as
+# Minigraph-Cactus's chromosomes do (halMergeChroms).  wf with its leaves' sequences renamed is
+# a second "chromosome", and that without B a third, which lacks a genome
+U="$TMP/union"
+rm -rf "$U"; mkdir -p "$U"
+"$BIN/hal" update "$TMP/wf" "$U/un2.hal" --renameSequence A:a1=a2 --renameSequence B:b1=b2 --meta JOB=two >/dev/null 2>&1
+"$BIN/hal" update "$U/un2.hal" "$U/un3.hal" --remove B --renameSequence A:a2=a3 >/dev/null 2>&1
+un_in=("$TMP/wf" "$U/un2.hal" "$U/un3.hal")
+check "hal merge --union of three, one without B: validates" \
+    sh -c "'$BIN/hal' merge --union --threads 2 '$U/un.hal' ${un_in[*]} 2>'$U/un.log' && '$BIN/hal' validate '$U/un.hal' >/dev/null"
+check "... each genome's sequences are every input's in turn, R's (it has children) renamed NAME_i" \
+    test "$("$BIN/hal" stats "$U/un.hal" --sequences R)/$("$BIN/hal" stats "$U/un.hal" --sequences A)/$("$BIN/hal" stats "$U/un.hal" --sequences B)" \
+    = "r1_0,r2_0,r1_1,r2_1,r1_2,r2_2/a1,a2,a3/b1,b2"
+union_runs() {   # union_runs G: G's runs in every input, its parent's sequences named as the union names them
+    local i=0 a
+    for a in "${un_in[@]}"; do
+        "$BIN/hal" stats "$a" --runs "$1" 2>/dev/null | awk -F'\t' -v i=$i 'BEGIN { OFS = "\t" } { split($4, p, ":"); $4 = p[1] "_" i ":" p[2]; print }'
+        i=$((i + 1))
+    done | sort
+}
+check "... A's runs (one reversed) are every input's" cmp <(union_runs A) <("$BIN/hal" stats "$U/un.hal" --runs A | sort)
+check "... B's (a paralog) too, from the two inputs that have B" cmp <(union_runs B) <("$BIN/hal" stats "$U/un.hal" --runs B | sort)
+check "... and so are the bases, R's under its new names" \
+    cmp <(for a in "${un_in[@]}"; do "$BIN/hal" fasta "$a" R; done | grep -v '>') <("$BIN/hal" fasta "$U/un.hal" R | grep -v '>')
+check "... A's, names and all" cmp <(for a in "${un_in[@]}"; do "$BIN/hal" fasta "$a" A; done) <("$BIN/hal" fasta "$U/un.hal" A)
+check "... metadata the inputs agree on kept, JOB (only in one) left out and said so" \
+    sh -c "'$BIN/hal' stats '$U/un.hal' --metaData | grep -q '^made' && ! '$BIN/hal' stats '$U/un.hal' --metaData | grep -q JOB && grep -q 'JOB differs' '$U/un.log'"
+"$BIN/hal" merge --union "$U/un1.hal" "${un_in[@]}" >/dev/null 2>&1
+check "... the same bytes on 1 thread" cmp "$U/un.hal" "$U/un1.hal"
+"$BIN/hal" merge --union --directory "$U/und" "${un_in[@]}" >/dev/null 2>&1
+"$BIN/hal" pack "$U/und" "$U/unp.hal" >/dev/null 2>&1
+check "... as a directory, which packs to the same bytes" cmp "$U/un.hal" "$U/unp.hal"
+"$BIN/hal" merge --union --exclude B "$U/unx.hal" "${un_in[@]}" >/dev/null 2>&1
+check "--exclude B: R and A only" test "$("$BIN/hal" stats "$U/unx.hal" --genomes 2>&1)" = "R A"
+check "... A's runs as with B" cmp <("$BIN/hal" stats "$U/un.hal" --runs A) <("$BIN/hal" stats "$U/unx.hal" --runs A)
+rm -rf "$U/unx.hal"
+refuses "--union refuses a leaf's sequence in two inputs (wf twice)" "$BIN/hal" merge --union "$U/unx.hal" "$TMP/wf" "$TMP/wf"
+check "... and leaves nothing, not even its scratch directory" test ! -e "$U/unx.hal" -a ! -e "$U/unx.hal.union-tmp"
+refuses "--union refuses roots of different names" "$BIN/hal" merge --union "$U/unx.hal" "$TMP/wf" "$TMP/fr_sub.hal"
+refuses "--union refuses to leave out the root" "$BIN/hal" merge --union --exclude R "$U/unx.hal" "${un_in[@]}"
+refuses "--union refuses to leave out a genome no input has" "$BIN/hal" merge --union --exclude Q "$U/unx.hal" "${un_in[@]}"
+refuses "--union refuses to leave out a genome with children" "$BIN/hal" merge --union --exclude "$x" "$U/unx.hal" "$A" "$A"
+refuses "--threads without --union is refused" "$BIN/hal" merge --threads 2 "$TMP/mgx" "$TMP/fr_top" "$TMP/fr_sub.hal"
+rm -rf "$U"
 
 echo "open files (a directory alignment's members share a pool of descriptors):"
 # the same output with the open-file limit below two per genome, and with a pool of 2
