@@ -208,6 +208,94 @@ PYEOF
     "$BIN/hal" liftover "$A" "${genomes[1]}" "$TMP/p6.bed" "${genomes[2]}" "$TMP/f3.psl" --outPSLWithName 2>/dev/null
     check "--outPSLWithName as halLiftover's" sh -c "python3 '$TMP/pslcmp.py' '$TMP/hal.psl' '$TMP/f3.psl' named | grep -qv DIFFERENT"
 
+    # hal paf: over whole sequences (or --bed intervals), the aligned base pairs of
+    # hal liftover --outPSL, for every pair of genomes, with and without --noDupes; each
+    # branch with hal2paf's pairs and column 10; the same output on any number of threads.
+    # pafcmp.py reads PSL or PAF (walking each CIGAR, which must end where the line says),
+    # joins each file's blocks where they continue one another, and compares them; with
+    # "matches", also column 10 (PSL: matches + repMatches) per sequence pair.
+    cat >"$TMP/pafcmp.py" <<'PYEOF'
+import sys, re, collections
+def blocks(path):
+    out, counts = [], collections.Counter()
+    for line in open(path):
+        f = line.rstrip("\n").split("\t")
+        if len(f) >= 21 and f[8] in ("++", "+-", "-+", "--"):
+            qs, ts, qn, qsize, tn, tsize = f[8][0], f[8][1], f[9], int(f[10]), f[13], int(f[14])
+            sizes, qst, tst = ([int(x) for x in f[k].rstrip(",").split(",")] for k in (18, 19, 20))
+            strand = "-" if (qs == "-") != (ts == "-") else "+"
+            for n, q, t in zip(sizes, qst, tst):
+                if qs == "-": q = qsize - q - n
+                if ts == "-": t = tsize - t - n
+                out.append((qn, tn, strand, q, t, n))
+            counts[(qn, tn)] += int(f[0]) + int(f[2])
+        else:
+            qn, q0, q1, strand, tn, t0, t1 = f[0], int(f[2]), int(f[3]), f[4], f[5], int(f[7]), int(f[8])
+            qn, tn = qn.split(".", 1)[-1], tn.split(".", 1)[-1]
+            cg = [x for x in f[12:] if x.startswith("cg:Z:")][0][5:]
+            t, q = t0, (q0 if strand == "+" else q1)       # the target forward; the query backward on -
+            for n, o in re.findall(r"(\d+)([MID])", cg):
+                n = int(n)
+                if o == "M":
+                    out.append((qn, tn, strand, q if strand == "+" else q - n, t, n))
+                    t += n
+                if o in "MI": q += n if strand == "+" else -n
+                if o == "D": t += n
+            if t != t1 or q != (q1 if strand == "+" else q0): raise SystemExit("CIGAR does not fit: " + line[:200])
+            counts[(qn, tn)] += int(f[9])
+    def diag(b): return b[4] - b[3] if b[2] == "+" else b[4] + b[5] - 1 + b[3]
+    out.sort(key=lambda b: (b[0], b[1], b[2], diag(b), b[3]))
+    joined = []
+    for b in out:
+        if joined and joined[-1][:3] == b[:3] and diag(joined[-1]) == diag(b) and joined[-1][3] + joined[-1][5] == b[3]:
+            p = joined[-1]
+            joined[-1] = (p[0], p[1], p[2], p[3], p[4] if b[2] == "+" else b[4], p[5] + b[5])
+        else:
+            joined.append(b)
+    return collections.Counter((b[0], b[1], b[2], diag(b), b[3], b[5]) for b in joined), counts
+(a, ca), (b, cb) = blocks(sys.argv[1]), blocks(sys.argv[2])
+print("same" if a == b and (len(sys.argv) < 4 or ca == cb) else "DIFFERENT")
+PYEOF
+    npaf=0
+    for src in "${genomes[@]:0:4}"; do
+        "$BIN/hal" stats "$A" --chromSizes "$src" | awk '$2>0 {print $1"\t0\t"$2"\tw\t0\t+"}' >"$TMP/whole.bed"
+        for tgt in "${genomes[@]}"; do
+            [ "$src" = "$tgt" ] && continue
+            for nd in "" --noDupes; do
+                "$BIN/hal" liftover $nd --outPSL "$A" "$src" "$TMP/whole.bed" "$tgt" "$TMP/l.psl" 2>/dev/null
+                "$BIN/hal" paf $nd "$A" "$src" "$tgt" "$TMP/p.paf"
+                if [ "$(python3 "$TMP/pafcmp.py" "$TMP/l.psl" "$TMP/p.paf")" = same ]; then npaf=$((npaf + 1))
+                else echo "  FAIL hal paf $nd $src -> $tgt: not liftover --outPSL's aligned pairs"; fails=$((fails + 1)); fi
+            done
+        done
+    done
+    echo "  ok   hal paf, $npaf runs: liftover --outPSL's aligned base pairs, every CIGAR fitting its line"
+    if [ -x "$BIN/hal2paf" ]; then
+        "$BIN/hal2paf" "$H" >"$TMP/old.paf"
+        nbr=0
+        for g in "${genomes[@]}"; do
+            p=$("$BIN/halStats" --parent "$g" "$H")
+            { [ -z "$p" ] || [ "$p" = NULL ]; } && continue
+            grep "^$g\." "$TMP/old.paf" >"$TMP/oldg.paf"
+            "$BIN/hal" paf "$A" "$g" "$p" "$TMP/p.paf"
+            if [ "$(python3 "$TMP/pafcmp.py" "$TMP/oldg.paf" "$TMP/p.paf" matches)" = same ]; then nbr=$((nbr + 1))
+            else echo "  FAIL hal paf $g -> $p: not hal2paf's aligned pairs and matches"; fails=$((fails + 1)); fi
+        done
+        echo "  ok   hal paf, $nbr branches: hal2paf's aligned base pairs and matches"
+    fi
+    "$BIN/hal" paf "$A" "${genomes[3]},${genomes[4]}" "${genomes[1]}" "$TMP/t1.paf"
+    "$BIN/hal" paf --threads 3 "$A" "${genomes[3]},${genomes[4]}" "${genomes[1]}" "$TMP/t3.paf"
+    check "hal paf --threads 3 writes what one thread does" cmp "$TMP/t1.paf" "$TMP/t3.paf"
+    "$BIN/hal" stats "$A" --chromSizes "${genomes[3]}" | awk 'BEGIN{srand(5)} $2>0 {for (i=0;i<5;i++){s=int(rand()*$2); w=1+int(rand()*5000);
+        if (s+w>$2) w=$2-s; if (w>0) printf "%s\t%d\t%d\tb%d\t0\t+\n", $1, s, s+w, i}}' >"$TMP/pb.bed"
+    "$BIN/hal" liftover --outPSL "$A" "${genomes[3]}" "$TMP/pb.bed" "${genomes[1]}" "$TMP/l.psl" 2>/dev/null
+    "$BIN/hal" paf --bed "$TMP/pb.bed" "$A" "${genomes[3]}" "${genomes[1]}" "$TMP/p.paf"
+    check "hal paf --bed: liftover --outPSL's pairs for the same intervals" \
+        sh -c "python3 '$TMP/pafcmp.py' '$TMP/l.psl' '$TMP/p.paf' | grep -qx same"
+    refuses "hal paf --bed with two source genomes" \
+        "$BIN/hal" paf --bed "$TMP/pb.bed" "$A" "${genomes[3]},${genomes[4]}" "${genomes[1]}"
+    refuses "hal paf from a genome to itself" "$BIN/hal" paf "$A" "${genomes[1]}" "${genomes[1]}"
+
     # --coalescenceLimit.  Up to the limit's child, the paralogs come from each genome's
     # own copies; above the lowest common ancestor's parent they are carried back down
     # through canonical copies, which halRandGen sets arbitrarily (see --noDupes above).

@@ -22,6 +22,7 @@ const Command COMMANDS[] = {
 #endif
     {"validate", "check an alignment's manifest, genome files and DNA", hal3::main_validate},
     {"liftover", "map BED intervals from one genome to another", hal3::main_liftover},
+    {"paf", "one genome (or several) aligned to another, through the tree, as PAF", hal3::main_paf},
     {"maf", "export MAF blocks anchored on a reference genome", hal3::main_maf},
     {"wig", "project scores on the universal axis (maf --universal --axisRow) onto a genome", hal3::main_wig},
     {"columns", "universal columns as trees of bases (each base with its parent), as text", hal3::main_columns},

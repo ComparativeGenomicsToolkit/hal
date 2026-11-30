@@ -133,6 +133,81 @@ bool canMergeRight(const MSeg &a, const MSeg &b, const set<int64_t> &cutSet) {
 
 /* BlockMapper::equalTargetStart */
 bool equalTargetStart(const MSeg &a, const MSeg &b) { return a.tLo == b.tLo; }
+
+/* liftInterval's pieces of [start, end) of source sequence srcSeq as halLiftover's
+ * mapped segments (flip: as for a BED line on '-'), overlaps on the target broken */
+vector<MSeg> mappedSegments(const Genome *src, uint32_t srcSeq, int64_t start, int64_t end, const Genome *tgt, bool dupes,
+                            const Genome *coalescenceLimit, CursorCache &cursors, bool flip) {
+    vector<LiftPiece> pieces;
+    liftInterval(src, srcSeq, start, end, tgt, dupes, pieces, &cursors, coalescenceLimit);
+    int64_t srcOff = src->sequenceStart(srcSeq);
+    vector<MSeg> segs;
+    segs.reserve(pieces.size());
+    for (const LiftPiece &p : pieces) {
+        int64_t tOff = tgt->sequenceStart(p.tgtSeq);
+        segs.push_back(MSeg{tOff + p.tgtStart, tOff + p.tgtStart + p.length - 1, p.reversed != flip,
+                            srcOff + p.srcStart, srcOff + p.srcStart + p.length - 1, flip, p.tgtSeq});
+    }
+    return breakOverlaps(move(segs));
+}
+
+/* The loop over _mappedSegments with BlockMapper::extractSegment: emit(fragments) for
+ * each mapped block, fragments the indices in segs of its segments, first to last, each
+ * continuing the one before it on both genomes (so all on one target sequence). */
+void extractBlocks(const vector<MSeg> &segs, const function<void(const vector<size_t> &)> &emit) {
+    vector<bool> gone(segs.size(), false);
+    set<int64_t> queryCutPoints;
+    vector<size_t> fragments;
+    for (size_t start = 0; start < segs.size(); start++) {
+        if (gone[start]) continue;
+        fragments.assign(1, start);
+        uint32_t startSeq = segs[start].tSeq;
+        auto nextAlive = [&](size_t k) {
+            while (k < segs.size() && gone[k]) k++;
+            return k;
+        };
+        vector<size_t> v1{start}, v2, toErase;
+        size_t next = nextAlive(start + 1);
+        while (next < segs.size() && equalTargetStart(segs[v1.back()], segs[next])) {
+            v1.push_back(next);
+            next = nextAlive(next + 1);
+        }
+        while (next < segs.size()) {
+            while (next < segs.size() && (v2.empty() || equalTargetStart(segs[v2.back()], segs[next])) &&
+                   v2.size() < v1.size()) {
+                v2.push_back(next);
+                next = nextAlive(next + 1);
+            }
+            bool canMerge = v1.size() == v2.size();
+            for (size_t i = 0; i < v1.size() && canMerge; ++i)
+                canMerge = segs[v2[i]].tSeq == startSeq && canMergeRight(segs[v1[i]], segs[v2[i]], queryCutPoints);
+            if (!canMerge) break;
+            fragments.push_back(v2[0]);
+            toErase.push_back(v2[0]);
+            v1.clear();
+            swap(v1, v2);
+        }
+        if (v1.size() > 1) {
+            const MSeg &b = segs[fragments.back()];
+            queryCutPoints.insert(max(b.tStart(), b.tEnd()));
+        }
+        for (size_t e : toErase) gone[e] = true;
+        emit(fragments);
+    }
+}
+}
+
+void liftBlocks(const Genome *src, uint32_t srcSeq, int64_t start, int64_t end, const Genome *tgt, bool dupes,
+                const Genome *coalescenceLimit, CursorCache &cursors, vector<LiftBlock> &out) {
+    vector<MSeg> segs = mappedSegments(src, srcSeq, start, end, tgt, dupes, coalescenceLimit, cursors, false);
+    int64_t srcOff = src->sequenceStart(srcSeq);
+    extractBlocks(segs, [&](const vector<size_t> &fragments) {
+        const MSeg &front = segs[fragments.front()], &back = segs[fragments.back()];
+        int64_t tLo = min(front.tLo, back.tLo), tHi = max(front.tHi, back.tHi);
+        int64_t sLo = min(front.sLo, back.sLo), sHi = max(front.sHi, back.sHi);
+        if (tHi - tLo != sHi - sLo) throw runtime_error("liftover: a mapped block is not ungapped (internal error)");
+        out.push_back(LiftBlock{sLo - srcOff, front.tSeq, tLo - tgt->sequenceStart(front.tSeq), sHi - sLo + 1, !front.parallel()});
+    });
 }
 
 BedLiftover::BedLiftover(const Alignment &alignment, const Genome *src, const Genome *tgt, const BedLiftoverOptions &opts,
@@ -179,59 +254,12 @@ void BedLiftover::visitLine() {
 
 /* BlockLiftover::liftInterval */
 void BedLiftover::liftBedInterval(BedList &mappedBedLines) {
-    vector<LiftPiece> pieces;
-    liftInterval(_src, (uint32_t)_srcSeq, _bedLine._start, _bedLine._end, _tgt, _opts.dupes, pieces, &_cursors,
-                 _opts.coalescenceLimit);
-    if (pieces.empty()) return;
-    bool flip = _bedLine._strand == '-';
+    vector<MSeg> segs = mappedSegments(_src, (uint32_t)_srcSeq, _bedLine._start, _bedLine._end, _tgt, _opts.dupes,
+                                       _opts.coalescenceLimit, _cursors, _bedLine._strand == '-');
+    if (segs.empty()) return;
     int64_t srcOff = _src->sequenceStart((uint32_t)_srcSeq);
-    vector<MSeg> segs;
-    for (const LiftPiece &p : pieces) {
-        int64_t tOff = _tgt->sequenceStart(p.tgtSeq);
-        segs.push_back(MSeg{tOff + p.tgtStart, tOff + p.tgtStart + p.length - 1, p.reversed != flip,
-                            srcOff + p.srcStart, srcOff + p.srcStart + p.length - 1, flip, p.tgtSeq});
-    }
-    segs = breakOverlaps(move(segs));
-
-    /* the loop over _mappedSegments with BlockMapper::extractSegment */
-    vector<bool> gone(segs.size(), false);
-    set<int64_t> queryCutPoints;
-    vector<size_t> fragments;
-    for (size_t start = 0; start < segs.size(); start++) {
-        if (gone[start]) continue;
-        fragments.assign(1, start);
-        uint32_t startSeq = segs[start].tSeq;
-        auto nextAlive = [&](size_t k) {
-            while (k < segs.size() && gone[k]) k++;
-            return k;
-        };
-        vector<size_t> v1{start}, v2, toErase;
-        size_t next = nextAlive(start + 1);
-        while (next < segs.size() && equalTargetStart(segs[v1.back()], segs[next])) {
-            v1.push_back(next);
-            next = nextAlive(next + 1);
-        }
-        while (next < segs.size()) {
-            while (next < segs.size() && (v2.empty() || equalTargetStart(segs[v2.back()], segs[next])) &&
-                   v2.size() < v1.size()) {
-                v2.push_back(next);
-                next = nextAlive(next + 1);
-            }
-            bool canMerge = v1.size() == v2.size();
-            for (size_t i = 0; i < v1.size() && canMerge; ++i)
-                canMerge = segs[v2[i]].tSeq == startSeq && canMergeRight(segs[v1[i]], segs[v2[i]], queryCutPoints);
-            if (!canMerge) break;
-            fragments.push_back(v2[0]);
-            toErase.push_back(v2[0]);
-            v1.clear();
-            swap(v1, v2);
-        }
-        if (v1.size() > 1) {
-            const MSeg &b = segs[fragments.back()];
-            queryCutPoints.insert(max(b.tStart(), b.tEnd()));
-        }
-        for (size_t e : toErase) gone[e] = true;
-
+    extractBlocks(segs, [&](const vector<size_t> &fragments) {
+        uint32_t startSeq = segs[fragments.front()].tSeq;
         const MSeg &front = segs[fragments.front()], &back = segs[fragments.back()];
         int64_t seqStart = _tgt->sequenceStart(startSeq);
         mappedBedLines.push_back(_bedLine);
@@ -240,7 +268,7 @@ void BedLiftover::liftBedInterval(BedList &mappedBedLines) {
         out._chrName = _tgt->sequenceName(startSeq);
         out._start = min(min(front.tStart(), front.tEnd()), min(back.tStart(), back.tEnd())) - seqStart;
         out._end = 1 + max(max(front.tStart(), front.tEnd()), max(back.tStart(), back.tEnd())) - seqStart;
-        out._strand = segs[start].tRev ? '-' : '+';
+        out._strand = front.tRev ? '-' : '+';
         out._srcStart = min(min(front.sStart(), front.sEnd()), min(back.sStart(), back.sEnd()));
         out._srcStrand = front.sRev ? '-' : '+';
         if (_bedLine._strand == '.') {
@@ -263,7 +291,7 @@ void BedLiftover::liftBedInterval(BedList &mappedBedLines) {
                 countBases(m.sLo - srcOff, m.sHi - m.sLo + 1, m.tSeq, m.tLo - seqStart, !m.parallel(), psl);
             }
         }
-    }
+    });
 }
 
 /* The counts of BlockLiftover::readPSLInfo, base by base and case-sensitive as there

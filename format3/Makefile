@@ -18,7 +18,7 @@ libHal3_srcs = impl/hal3Manifest.cpp impl/hal3Store.cpp impl/hal3Likelihood.cpp 
     impl/hal3Universal.cpp impl/hal3MafExport.cpp impl/hal3Columns.cpp impl/hal3Api.cpp impl/hal3Writer.cpp impl/hal3Cactus.cpp impl/hal3_c.cpp impl/hal3Update.cpp impl/hal3Cli.cpp \
     impl/hal3Segments.cpp
 libHal3_objs = ${libHal3_srcs:%.cpp=${modObjDir}/%.o}
-cmd_srcs = impl/cmd_validate.cpp impl/cmd_liftover.cpp impl/cmd_maf.cpp impl/cmd_fasta.cpp impl/cmd_stats.cpp impl/cmd_coverage.cpp impl/cmd_pack.cpp impl/cmd_update.cpp impl/cmd_merge.cpp impl/cmd_import.cpp impl/cmd_likelihoods.cpp impl/cmd_wig.cpp impl/cmd_columns.cpp impl/cmd_4d.cpp
+cmd_srcs = impl/cmd_validate.cpp impl/cmd_liftover.cpp impl/cmd_paf.cpp impl/cmd_maf.cpp impl/cmd_fasta.cpp impl/cmd_stats.cpp impl/cmd_coverage.cpp impl/cmd_pack.cpp impl/cmd_update.cpp impl/cmd_merge.cpp impl/cmd_import.cpp impl/cmd_likelihoods.cpp impl/cmd_wig.cpp impl/cmd_columns.cpp impl/cmd_4d.cpp
 convert_srcs = impl/cmd_convert.cpp impl/hal3Convert.cpp
 # halLiftover's BED reading and writing, used as is (they need nothing of libHal but
 # halCommon's string helpers), compiled here so no HAL library is linked
