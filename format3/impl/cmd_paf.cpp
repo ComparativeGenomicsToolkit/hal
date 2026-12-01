@@ -2,7 +2,7 @@
  * hal paf: the alignment of one genome (or several) to another, through the tree, as PAF.
  *
  * The aligned bases are hal liftover's, in the blocks hal liftover --outPSL makes
- * (liftBlocks, hal3BedLiftover.h).  Only the grouping of blocks into lines is its own:
+ * (liftBlocks, hal3Liftover.h).  Only the grouping of blocks into lines is its own:
  * liftover's, made for the blocks of a BED12 line, adds a block only to the line made
  * last, across any gap, which over a whole chromosome breaks a line at every block that
  * maps elsewhere and bridges jumps of megabases.  Here blocks are taken in source order
@@ -10,7 +10,7 @@
  * with the smallest gaps, of at most --maxGap on each genome.
  */
 #include "hal3Alignment.h"
-#include "hal3BedLiftover.h"
+#include "hal3Liftover.h"
 #include "hal3Cli.h"
 #include "hal3Walk.h"
 

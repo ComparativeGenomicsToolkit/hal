@@ -6,6 +6,7 @@
  */
 
 #include "halBlockViz.h"
+#include "hal3BlockViz.h"
 #include "hal.h"
 #include "halAlignmentInstance.h"
 #include "halBlockMapper.h"
@@ -88,6 +89,10 @@ static bool isHalFile(char *lodFilePath) {
 }
 
 extern "C" int halOpenHalOrLod(char *lodFilePath, char **errStr) {
+    // a HAL format 3 alignment (format3/inc/hal3BlockViz.h); its handles carry HAL3BV_HANDLE_BIT
+    if (hal3bv_is_format3(lodFilePath)) {
+        return hal3bv_open(lodFilePath, errStr);
+    }
     halLock();
     try {
         bool isHal = isHalFile(lodFilePath);
@@ -112,6 +117,9 @@ extern "C" int halOpenLOD(char *lodFilePath, char **errStr) {
 }
 
 extern "C" int halOpen(char *halFilePath, char **errStr) {
+    if (hal3bv_is_format3(halFilePath)) {
+        return hal3bv_open(halFilePath, errStr);
+    }
     halLock();
     try {
         int handle = openLodOrHal(halFilePath, false, errStr);
@@ -158,6 +166,9 @@ static int openLodOrHal(char *inputPath, bool isLod, char **errStr) {
 }
 
 extern "C" int halClose(int handle, char **errStr) {
+    if (handle & HAL3BV_HANDLE_BIT) {
+        return hal3bv_close(handle, errStr);
+    }
     halLock();
     int ret = 0;
     try {
@@ -182,6 +193,9 @@ extern "C" int halClose(int handle, char **errStr) {
 }
 
 extern "C" int halCloseGenome(int handle, const char *genomeName, char**errStr) {
+    if (handle & HAL3BV_HANDLE_BIT) {
+        return hal3bv_close_genome(handle, genomeName, errStr);
+    }
     halLock();
     try {
         AlignmentConstPtr alignment = getExistingAlignment(handle, 0, true);
@@ -245,6 +259,10 @@ extern "C" struct hal_block_results_t *halGetBlocksInTargetRange(int halHandle, 
                                                                  hal_seqmode_type_t seqMode, hal_dup_type_t dupMode,
                                                                  int mapBackAdjacencies, const char *coalescenceLimitName,
                                                                  char **errStr) {
+    if (halHandle & HAL3BV_HANDLE_BIT) {
+        return hal3bv_get_blocks(halHandle, qSpecies, tSpecies, tChrom, tStart, tEnd, tReversed, seqMode, dupMode,
+                                 mapBackAdjacencies, coalescenceLimitName, errStr);
+    }
     halLock();
     hal_block_results_t *results = NULL;
     try {
@@ -407,6 +425,15 @@ halGetBlocksInTargetRange_filterByChrom(int halHandle, char *qSpecies, char *tSp
 extern "C" hal_int_t halGetMaf(FILE *outFile, int halHandle, hal_species_t *qSpeciesNames, char *tSpecies, char *tChrom,
                                hal_int_t tStart, hal_int_t tEnd, int maxRefGap, int maxBlockLength, int doDupes,
                                char **errStr) {
+    if (halHandle & HAL3BV_HANDLE_BIT) {
+        string msg = "halGetMaf: MAF output is not yet available for a HAL format 3 alignment";
+        if (errStr != NULL) {
+            *errStr = stString_copy(msg.c_str());
+        } else {
+            fprintf(stderr, "%s\n", msg.c_str());
+        }
+        return -1;
+    }
     halLock();
     hal_int_t numBytes = 0;
     try {
@@ -479,6 +506,9 @@ extern "C" hal_int_t halGetMAF(FILE *outFile, int halHandle, struct hal_species_
 }
 
 extern "C" struct hal_species_t *halGetSpecies(int halHandle, char **errStr) {
+    if (halHandle & HAL3BV_HANDLE_BIT) {
+        return hal3bv_get_species(halHandle, errStr);
+    }
     halLock();
     hal_species_t *head = NULL;
     try {
@@ -533,6 +563,9 @@ extern "C" struct hal_species_t *halGetSpecies(int halHandle, char **errStr) {
 
 extern "C" struct hal_species_t *halGetPossibleCoalescenceLimits(int halHandle, const char *qSpecies, const char *tSpecies,
                                                                  char **errStr) {
+    if (halHandle & HAL3BV_HANDLE_BIT) {
+        return hal3bv_get_coalescence_limits(halHandle, qSpecies, tSpecies, errStr);
+    }
     halLock();
     hal_species_t *head = NULL;
     try {
@@ -592,6 +625,9 @@ extern "C" void halFreeSpeciesList(struct hal_species_t *species) {
 }
 
 extern "C" struct hal_chromosome_t *halGetChroms(int halHandle, char *speciesName, char **errStr) {
+    if (halHandle & HAL3BV_HANDLE_BIT) {
+        return hal3bv_get_chroms(halHandle, speciesName, errStr);
+    }
     halLock();
     hal_chromosome_t *head = NULL;
     try {
@@ -639,6 +675,9 @@ extern "C" struct hal_chromosome_t *halGetChroms(int halHandle, char *speciesNam
 }
 
 extern "C" char *halGetDna(int halHandle, char *speciesName, char *chromName, hal_int_t start, hal_int_t end, char **errStr) {
+    if (halHandle & HAL3BV_HANDLE_BIT) {
+        return hal3bv_get_dna(halHandle, speciesName, chromName, start, end, errStr);
+    }
     halLock();
     char *dna = NULL;
     try {
@@ -684,6 +723,9 @@ extern "C" char *halGetDna(int halHandle, char *speciesName, char *chromName, ha
 }
 
 extern "C" hal_int_t halGetMaxLODQueryLength(int halHandle, char **errStr) {
+    if (halHandle & HAL3BV_HANDLE_BIT) {
+        return hal3bv_get_max_lod_query_length(halHandle, errStr);
+    }
     halLock();
     hal_int_t ret = 0;
     try {
@@ -1175,6 +1217,9 @@ static void chainReferenceParalogies(MappedSegmentSet& segMap, hal_index_t absSt
 }
 
 extern "C" struct hal_metadata_t *halGetGenomeMetadata(int halHandle, const char *genomeName, char **errStr) {
+    if (halHandle & HAL3BV_HANDLE_BIT) {
+        return hal3bv_get_genome_metadata(halHandle, genomeName, errStr);
+    }
     halLock();
     struct hal_metadata_t *ret = NULL;
     try {

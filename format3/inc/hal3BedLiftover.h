@@ -23,25 +23,6 @@
 
 namespace hal3 {
 
-/* One ungapped block of halLiftover's mapping: source sequence bases [srcStart,
- * srcStart+length) against target sequence tgtSeq's [tgtStart, tgtStart+length), the
- * first with the last when reversed (sequence coordinates). */
-struct LiftBlock {
-    int64_t srcStart;
-    uint32_t tgtSeq;
-    int64_t tgtStart;
-    int64_t length;
-    bool reversed;
-};
-
-/* The blocks of [start, end) of source sequence srcSeq lifted to tgt, as hal liftover
- * makes them for a block of a BED12 line on '+' (and --outPSL writes them): liftInterval's
- * pieces, overlaps on the target broken (insertAndBreakOverlaps), joined where they
- * continue one another on both genomes (BlockMapper::extractSegment).  Appended to out,
- * in halLiftover's order. */
-void liftBlocks(const Genome *src, uint32_t srcSeq, int64_t start, int64_t end, const Genome *tgt, bool dupes,
-                const Genome *coalescenceLimit, CursorCache &cursors, std::vector<LiftBlock> &out);
-
 struct BedLiftoverOptions {
     bool dupes = true;                          /* every copy of a duplicated base */
     bool psl = false;                           /* PSL lines instead of BED */

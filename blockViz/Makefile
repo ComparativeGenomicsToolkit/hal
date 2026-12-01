@@ -14,8 +14,10 @@ srcs = ${libHalBlockViz_srcs} ${blockVizBed_srcs} \
     ${blockVizMaf_srcs} ${blockVizTest_srcs}
 objs = ${srcs:%.cpp=${modObjDir}/%.o}
 depends = ${srcs:%.cpp=%.depend}
-inclSpec += -I${rootDir}/liftover/inc -I${rootDir}/lod/inc -I${rootDir}/maf/inc -I${halApiTestIncl}
-otherLibs += ${halApiTestSupportLibs} ${libHalBlockViz} ${libHalLiftover} ${libHalLod} ${libHalMaf}
+# a call on a format 3 alignment goes to libHal3 (format3/inc/hal3BlockViz.h)
+inclSpec += -I${rootDir}/liftover/inc -I${rootDir}/lod/inc -I${rootDir}/maf/inc -I${halApiTestIncl} -I${rootDir}/format3/inc
+otherLibs += ${halApiTestSupportLibs} ${libHalBlockViz} ${libHalLiftover} ${libHalLod} ${libHalMaf} ${format3Libs}
+LDLIBS += ${format3LDLIBS}
 progs =  ${binDir}/blockVizBed ${binDir}/blockVizMaf ${binDir}/blockVizTest
 
 testTmpDir = output

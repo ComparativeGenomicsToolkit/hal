@@ -2,11 +2,11 @@ rootDir = ..
 include ${rootDir}/include.mk
 modObjDir = ${objDir}/format3
 
-# liftmap and twobit64: the submodules, or sibling checkouts (see include.mk).  liftmap
-# built with HTTP reads (HTTP=1, below) needs libcurl, linked when the library has it.
-inclSpec += -I${liftmapDir}/src -I${twobit64Dir}/src
-format3Libs = ${libHal3} ${twobit64Dir}/libtwobit64.a ${liftmapDir}/libliftmap.a
-format3LDLIBS = -lz -lpthread $(shell nm ${liftmapDir}/libliftmap.a 2>/dev/null | grep -q ' U curl_easy_init' && echo -lcurl)
+# liftmap and twobit64: the submodules, or sibling checkouts (see include.mk, which also
+# has format3Libs and format3LDLIBS).  liftmap built with HTTP reads (HTTP=1, below) needs
+# libcurl, linked when the library has it.  blockViz/inc: hal3BlockViz.cpp returns
+# blockViz's structs.
+inclSpec += -I${liftmapDir}/src -I${twobit64Dir}/src -I${rootDir}/blockViz/inc
 
 # One binary, bin/hal, with a command per file (impl/cmd_*.cpp).  Everything but
 # `hal convert` uses no HAL API and no HDF5; convert reads the old format through
@@ -16,7 +16,7 @@ hal3Hdf5 ?= 1
 
 libHal3_srcs = impl/hal3Manifest.cpp impl/hal3Store.cpp impl/hal3Likelihood.cpp impl/hal3Alignment.cpp impl/hal3Liftover.cpp impl/hal3BedLiftover.cpp impl/hal3Walk.cpp \
     impl/hal3Universal.cpp impl/hal3MafExport.cpp impl/hal3Columns.cpp impl/hal3Api.cpp impl/hal3Writer.cpp impl/hal3Cactus.cpp impl/hal3_c.cpp impl/hal3Update.cpp impl/hal3Cli.cpp \
-    impl/hal3Segments.cpp
+    impl/hal3Segments.cpp impl/hal3BlockViz.cpp
 libHal3_objs = ${libHal3_srcs:%.cpp=${modObjDir}/%.o}
 cmd_srcs = impl/cmd_validate.cpp impl/cmd_liftover.cpp impl/cmd_paf.cpp impl/cmd_maf.cpp impl/cmd_fasta.cpp impl/cmd_stats.cpp impl/cmd_coverage.cpp impl/cmd_pack.cpp impl/cmd_update.cpp impl/cmd_merge.cpp impl/cmd_import.cpp impl/cmd_likelihoods.cpp impl/cmd_wig.cpp impl/cmd_columns.cpp impl/cmd_4d.cpp
 convert_srcs = impl/cmd_convert.cpp impl/hal3Convert.cpp
@@ -52,7 +52,8 @@ HTTP := $(shell d=$$(mktemp -d) && printf '\043include <curl/curl.h>\nint main()
 endif
 
 all : libs progs
-libs: ${libHal3}
+# liftmap and twobit64 with the libraries, so blockViz (built before format3) can link them
+libs: ${libHal3} ${twobit64Dir}/libtwobit64.a ${liftmapDir}/libliftmap.a
 progs: ${progs}
 
 # liftmap and twobit64, built here.  liftmap is rebuilt whenever its sources or the HTTP

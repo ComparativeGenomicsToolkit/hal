@@ -11,6 +11,8 @@
 #   - hal convert --checkOnly catches a genome's DNA replaced by another's
 #   - over HTTP (a local range server; skipped when hal was built without libcurl),
 #     a pack and a directory give the same output as the local files
+#   - blockViz (the browser's C interface) on format 3 gives HDF5's species, chromosomes,
+#     DNA and coalescence limits, and its blocks' aligned bases, on threads too
 #
 # usage: format3Test.sh BINDIR
 set -u
@@ -1798,6 +1800,90 @@ EOF
     kill $httpServer 2>/dev/null; wait $httpServer 2>/dev/null; httpServer=
 else
     echo "  skip (needs halStats and python3)"
+fi
+
+echo "blockViz (the browser's C interface) on format 3, against HDF5:"
+if [ ! -x "$BIN/blockVizTest" ] || [ ! -x "$BIN/blockVizMaf" ] || [ ! -x "$BIN/halStats" ]; then
+    echo "  skip (needs blockVizTest, blockVizMaf and halStats: build the blockViz and stats modules)"
+else
+    # Blocks are compared as aligned base pairs (with their bases, and the target bases in
+    # target dupe lists), not by block boundaries, which follow HAL's segments.  Exact
+    # where no canonical paralog is chosen.  Mapping down without dupes, and a
+    # self-alignment's paralogs (reached through the root), follow HAL's stored canonical
+    # pointers, arbitrary in halRandGen alignments (see hal liftover above): reported.
+    # Map-back adjacencies are not yet on format 3, so both sides run without them.
+    cat >"$TMP/bvcmp.py" <<'PYEOF'
+import sys
+def load(path, rev):
+    pairs, bases, dupes = set(), set(), set()
+    for line in open(path):
+        f = line.rstrip("\n").split("\t")
+        if f[0] == "block":
+            q, ts, qs, n, st, tseq, qseq = f[1], int(f[2]), int(f[3]), int(f[4]), f[5], f[6], f[7]
+            for i in range(n):
+                # with the target reversed, '-' pairs the bases in the same direction
+                qp = qs + i if (st == "+") != rev else qs + n - 1 - i
+                pairs.add((ts + i, q, qp, st))
+                if tseq: bases.add((ts + i, qp, tseq[i], qseq[i]))
+        elif f[0] == "dupe":
+            dupes.update(range(int(f[3]), int(f[3]) + int(f[4])))
+    return pairs, bases, dupes
+mode, x, y = sys.argv[1:4]
+rev = len(sys.argv) > 4
+a, b = load(x, rev), load(y, rev)
+if mode == "same":
+    print("same" if a == b and a[0] else "DIFFERENT")
+else:
+    print("%d of %d pairs as HDF5's" % (len(a[0] & b[0]), len(a[0])))
+PYEOF
+    bv() {   # bv OUT ALIGNMENT QUERY TARGET SEQUENCE START END [options]
+        local out=$1; shift
+        "$BIN/blockVizTest" "$@" --dump --noMapBack --numThreads 0 >"$out" 2>/dev/null
+    }
+    for bvseed in 1 7 23; do
+        bvH="$TMP/r$bvseed.hdf5.hal"; bvF="$TMP/r$bvseed.hdf5"
+        bvroot=$("$BIN/halStats" --root "$bvH")
+        bvleaves=($("$BIN/halStats" "$bvH" | awk -F', ' 'NR>2 && NF>2 && $2==0 {print $1}'))
+        bvl1=${bvleaves[0]}; bvl2=${bvleaves[${#bvleaves[@]}-1]}
+        bvs1=$("$BIN/halStats" --sequenceStats "$bvl1" "$bvH" | awk -F', ' 'NR==2 {print $1}')
+        bvsr=$("$BIN/halStats" --sequenceStats "$bvroot" "$bvH" | awk -F', ' 'NR==2 {print $1}')
+        "$BIN/blockVizTest" "$bvH" "$bvl2" "$bvl1" "$bvs1" 100 400 --info >"$TMP/bvi.h" 2>/dev/null
+        "$BIN/blockVizTest" "$bvF" "$bvl2" "$bvl1" "$bvs1" 100 400 --info >"$TMP/bvi.f" 2>/dev/null
+        check "seed $bvseed: species, chromosomes, coalescence limits, metadata and DNA as HDF5's" \
+            bash -c "grep -q '^dna' '$TMP/bvi.f' && cmp '$TMP/bvi.h' '$TMP/bvi.f'"
+        bvnsame=0; bvncase=0
+        while IFS='|' read -r bvq bvt bvseq bvrange bvopts; do
+            [ -z "$bvq" ] && continue
+            bvncase=$((bvncase + 1))
+            bv "$TMP/bv.h" "$bvH" $bvq $bvt $bvseq $bvrange $bvopts; bv "$TMP/bv.f" "$bvF" $bvq $bvt $bvseq $bvrange $bvopts
+            bvr=$(python3 "$TMP/bvcmp.py" same "$TMP/bv.h" "$TMP/bv.f" $(case "$bvopts" in *tReversed*) echo rev;; esac))
+            if [ "$bvr" = same ]; then bvnsame=$((bvnsame + 1)); else echo "  FAIL seed $bvseed: $bvq on $bvt $bvrange $bvopts: $bvr"; fails=$((fails + 1)); fi
+        done <<EOF
+$bvl2|$bvl1|$bvs1|0 0|--dupMode query --doSeq
+$bvl2|$bvl1|$bvs1|0 0|--dupMode target
+$bvl2|$bvl1|$bvs1|1000 6000|--dupMode target --doSeq
+$bvroot|$bvl1|$bvs1|0 0|--dupMode none --doSeq
+$bvroot|$bvl1|$bvs1|0 0|--dupMode none --tReversed
+$bvroot|$bvl1|$bvs1|0 0|--dupMode target
+$bvl1|$bvroot|$bvsr|0 0|--dupMode target
+$bvl1|$bvl1|$bvs1|0 0|--dupMode none --doSeq
+EOF
+        [ $bvnsame -eq $bvncase ] && echo "  ok   seed $bvseed: $bvncase block queries give HDF5's aligned bases, sequence and target dupes"
+        bvreport=""
+        for bvc in "$bvl2 $bvl1 $bvs1 0 0 --dupMode none" "$bvl1 $bvl1 $bvs1 0 0 --dupMode target" "$bvl2 $bvl1 $bvs1 0 0 --dupMode target --coalescenceLimit $bvroot"; do
+            bv "$TMP/bv.h" "$bvH" $bvc; bv "$TMP/bv.f" "$bvF" $bvc
+            bvreport="$bvreport; ${bvc#* * * 0 0 }: $(python3 "$TMP/bvcmp.py" report "$TMP/bv.f" "$TMP/bv.h")"
+        done
+        echo "       (canonical paralogs, reported${bvreport})"
+    done
+    check "threads: 8 threads on one format 3 handle get the serial blocks" \
+        "$BIN/blockVizTest" "$bvF" "$bvl2" "$bvl1" "$bvs1" 0 0 --dupMode target --doSeq --noMapBack --numThreads 8
+    check "halGetMaf on format 3 says it is not yet available" \
+        bash -c "'$BIN/blockVizMaf' '$bvF' '$bvl2' '$bvl1' '$bvs1' 0 1000 2>&1 | grep -q 'not yet available for a HAL format 3'"
+    refuses "a missing genome is refused" "$BIN/blockVizTest" "$bvF" nope "$bvl1" "$bvs1" 0 1000 --numThreads 0
+    # halRandGen genomes have no metadata: give one some
+    "$BIN/hal" update "$bvF" "$TMP/bvmeta.hal" --genomeMeta "$bvl1:browser=yes" --genomeMeta "$bvl1:assembly=x y" >/dev/null 2>&1
+    check "genome metadata, sorted by key" bash -c "'$BIN/blockVizTest' '$TMP/bvmeta.hal' '$bvl2' '$bvl1' '$bvs1' 0 10 --info 2>/dev/null | grep '^meta' | diff - <(printf 'meta\tassembly\tx y\nmeta\tbrowser\tyes\n')"
 fi
 
 echo "hal update:"

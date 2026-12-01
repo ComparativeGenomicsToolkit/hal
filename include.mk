@@ -22,6 +22,11 @@ libHal3 = ${libDir}/libHal3.a
 # update --init), or else sibling checkouts
 liftmapDir ?= $(if $(wildcard ${rootDir}/submodules/liftmap/src/liftmap.h),${rootDir}/submodules/liftmap,${rootDir}/../liftmap)
 twobit64Dir ?= $(if $(wildcard ${rootDir}/submodules/twobit64/src/twobit64.h),${rootDir}/submodules/twobit64,${rootDir}/../twobit64)
+# what links format 3 (libHal3.a: bin/hal, and blockViz, whose calls on a format 3
+# alignment go there).  liftmap is built by format3/Makefile, with HTTP reads when libcurl
+# links; libcurl is then linked too.
+format3Libs = ${libHal3} ${twobit64Dir}/libtwobit64.a ${liftmapDir}/libliftmap.a
+format3LDLIBS = -lz -lpthread $(shell nm ${liftmapDir}/libliftmap.a 2>/dev/null | grep -q ' U curl_easy_init' && echo -lcurl)
 
 inclSpec += -I${rootDir}/api/inc -Iimpl -Iinc -I${rootDir}/liftover/inc
 

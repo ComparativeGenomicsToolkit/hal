@@ -407,4 +407,189 @@ void liftInterval(const Genome *src, uint32_t srcSeq, int64_t start, int64_t end
     }
     out.swap(cur);
 }
+
+/* ---------------------------------------------------------------- mapped blocks, as HAL's BlockMapper
+ *
+ * This follows HAL's code closely -- api/impl/halMappedSegment.cpp and
+ * halSegmentMapper.cpp for the order, the merge test and insertAndBreakOverlaps;
+ * liftover/impl/halBlockMapper.cpp for BlockMapper::extractSegment -- because hal
+ * liftover's output is to be byte-identical to halLiftover's and blockViz's blocks
+ * the same as HAL's.  Where it differs in form (pieces instead of segment iterators),
+ * the comments say which HAL code it stands for. */
+
+bool mappedSegLess(const MappedSeg &a, const MappedSeg &b) {
+    if (a.tLo != b.tLo) return a.tLo < b.tLo;
+    if (a.tHi != b.tHi) return a.tHi < b.tHi;
+    if (a.sLo != b.sLo) return a.sLo < b.sLo;
+    return a.sHi < b.sHi;
+}
+
+namespace {
+
+/* The part of m on target [lo, hi] (inclusive), source cut to match. */
+MappedSeg clipTarget(const MappedSeg &m, int64_t lo, int64_t hi) {
+    MappedSeg r = m;
+    r.tLo = lo;
+    r.tHi = hi;
+    if (m.parallel()) {
+        r.sLo = m.sLo + (lo - m.tLo);
+        r.sHi = m.sHi - (m.tHi - hi);
+    } else {
+        r.sLo = m.sLo + (m.tHi - hi);
+        r.sHi = m.sHi - (lo - m.tLo);
+    }
+    return r;
+}
+
+/* insertAndBreakOverlaps over the whole set: cut each segment at every boundary of
+ * any segment overlapping it on the target, so that overlapping segments become
+ * identical on the target; then keep one of each (source, target) pair, ordered. */
+vector<MappedSeg> breakOverlaps(vector<MappedSeg> segs) {
+    vector<MappedSeg> out;
+    sort(segs.begin(), segs.end(), [](const MappedSeg &a, const MappedSeg &b) { return a.tLo < b.tLo; });
+    size_t i = 0;
+    while (i < segs.size()) {
+        /* a cluster of segments connected by target overlap */
+        size_t j = i + 1;
+        int64_t hi = segs[i].tHi;
+        while (j < segs.size() && segs[j].tLo <= hi) hi = max(hi, segs[j++].tHi);
+        if (j == i + 1) {
+            out.push_back(segs[i]);
+        } else {
+            vector<int64_t> cuts;     /* first positions of pieces */
+            for (size_t k = i; k < j; k++) {
+                cuts.push_back(segs[k].tLo);
+                cuts.push_back(segs[k].tHi + 1);
+            }
+            sort(cuts.begin(), cuts.end());
+            cuts.erase(unique(cuts.begin(), cuts.end()), cuts.end());
+            for (size_t k = i; k < j; k++) {
+                const MappedSeg &m = segs[k];
+                auto c = upper_bound(cuts.begin(), cuts.end(), m.tLo);
+                int64_t from = m.tLo;
+                for (; c != cuts.end() && *c <= m.tHi; ++c) {
+                    out.push_back(clipTarget(m, from, *c - 1));
+                    from = *c;
+                }
+                out.push_back(clipTarget(m, from, m.tHi));
+            }
+        }
+        i = j;
+    }
+    sort(out.begin(), out.end(), mappedSegLess);
+    out.erase(unique(out.begin(), out.end(),
+                     [](const MappedSeg &a, const MappedSeg &b) { return !mappedSegLess(a, b) && !mappedSegLess(b, a); }),
+              out.end());
+    return out;
+}
+
+/* MappedSegment::canMergeRightWith(next, cutSet, sourceCutSet), sourceCutSet null for
+ * none */
+bool canMergeRight(const MappedSeg &a, const MappedSeg &b, const set<int64_t> &cutSet, const set<int64_t> *sourceCutSet) {
+    if (a.tRev != b.tRev || a.sRev != b.sRev) return false;
+    int64_t qdelta, rdelta, cut, sourceCut;
+    if (!a.tRev && !a.sRev) {
+        qdelta = b.tStart() - a.tEnd();
+        rdelta = b.sStart() - a.sEnd();
+        cut = a.tEnd();
+        sourceCut = a.sEnd();
+    } else if (a.tRev && a.sRev) {
+        qdelta = b.tEnd() - a.tStart();
+        rdelta = b.sEnd() - a.sStart();
+        cut = a.tStart();
+        sourceCut = a.sStart();
+    } else if (!a.tRev && a.sRev) {
+        qdelta = b.tStart() - a.tEnd();
+        rdelta = a.sEnd() - b.sStart();
+        cut = a.tEnd();
+        sourceCut = b.sStart();
+    } else {
+        qdelta = b.tEnd() - a.tStart();
+        rdelta = a.sStart() - b.sEnd();
+        cut = a.tStart();
+        sourceCut = b.sEnd();
+    }
+    if (qdelta != 1 || rdelta != 1) return false;
+    if (sourceCutSet && sourceCutSet->count(sourceCut)) return false;
+    return cutSet.find(cut) == cutSet.end();
+}
+
+/* BlockMapper::equalTargetStart */
+bool equalTargetStart(const MappedSeg &a, const MappedSeg &b) { return a.tLo == b.tLo; }
+}
+
+vector<MappedSeg> mappedSegments(const Genome *src, uint32_t srcSeq, int64_t start, int64_t end, const Genome *tgt, bool dupes,
+                                 const Genome *coalescenceLimit, CursorCache &cursors, bool flip) {
+    vector<LiftPiece> pieces;
+    liftInterval(src, srcSeq, start, end, tgt, dupes, pieces, &cursors, coalescenceLimit);
+    int64_t srcOff = src->sequenceStart(srcSeq);
+    vector<MappedSeg> segs;
+    segs.reserve(pieces.size());
+    for (const LiftPiece &p : pieces) {
+        int64_t tOff = tgt->sequenceStart(p.tgtSeq);
+        segs.push_back(MappedSeg{tOff + p.tgtStart, tOff + p.tgtStart + p.length - 1, p.reversed != flip,
+                                 srcOff + p.srcStart, srcOff + p.srcStart + p.length - 1, flip, p.tgtSeq});
+    }
+    return breakOverlaps(move(segs));
+}
+
+void extractBlocks(const vector<MappedSeg> &segs, const function<void(const vector<size_t> &)> &emit,
+                   const vector<bool> *paralogous, const set<int64_t> *sourceCuts) {
+    vector<bool> gone(segs.size(), false);
+    set<int64_t> queryCutPoints;
+    vector<size_t> fragments;
+    for (size_t start = 0; start < segs.size(); start++) {
+        if (gone[start]) continue;
+        fragments.assign(1, start);
+        uint32_t startSeq = segs[start].tSeq;
+        auto nextAlive = [&](size_t k) {
+            while (k < segs.size() && gone[k]) k++;
+            return k;
+        };
+        vector<size_t> v1{start}, v2, toErase;
+        size_t next = nextAlive(start + 1);
+        while (next < segs.size() && equalTargetStart(segs[v1.back()], segs[next])) {
+            v1.push_back(next);
+            next = nextAlive(next + 1);
+        }
+        while (next < segs.size()) {
+            while (next < segs.size() && (v2.empty() || equalTargetStart(segs[v2.back()], segs[next])) &&
+                   v2.size() < v1.size()) {
+                v2.push_back(next);
+                next = nextAlive(next + 1);
+            }
+            bool canMerge = v1.size() == v2.size();
+            for (size_t i = 0; i < v1.size() && canMerge; ++i)
+                canMerge = segs[v2[i]].tSeq == startSeq && canMergeRight(segs[v1[i]], segs[v2[i]], queryCutPoints, sourceCuts) &&
+                           (!paralogous || (*paralogous)[v1[i]] == (*paralogous)[v2[i]]);
+            if (!canMerge) break;
+            fragments.push_back(v2[0]);
+            toErase.push_back(v2[0]);
+            v1.clear();
+            swap(v1, v2);
+        }
+        if (v1.size() > 1) {
+            const MappedSeg &b = segs[fragments.back()];
+            queryCutPoints.insert(max(b.tStart(), b.tEnd()));
+        }
+        for (size_t e : toErase) gone[e] = true;
+        emit(fragments);
+    }
+}
+
+LiftBlock liftBlockOf(const vector<MappedSeg> &segs, const vector<size_t> &fragments, const Genome *src, uint32_t srcSeq,
+                      const Genome *tgt) {
+    const MappedSeg &front = segs[fragments.front()], &back = segs[fragments.back()];
+    int64_t tLo = min(front.tLo, back.tLo), tHi = max(front.tHi, back.tHi);
+    int64_t sLo = min(front.sLo, back.sLo), sHi = max(front.sHi, back.sHi);
+    if (tHi - tLo != sHi - sLo) throw runtime_error("liftover: a mapped block is not ungapped (internal error)");
+    return LiftBlock{sLo - src->sequenceStart(srcSeq), front.tSeq, tLo - tgt->sequenceStart(front.tSeq), sHi - sLo + 1,
+                     !front.parallel()};
+}
+
+void liftBlocks(const Genome *src, uint32_t srcSeq, int64_t start, int64_t end, const Genome *tgt, bool dupes,
+                const Genome *coalescenceLimit, CursorCache &cursors, vector<LiftBlock> &out) {
+    vector<MappedSeg> segs = mappedSegments(src, srcSeq, start, end, tgt, dupes, coalescenceLimit, cursors, false);
+    extractBlocks(segs, [&](const vector<size_t> &fragments) { out.push_back(liftBlockOf(segs, fragments, src, srcSeq, tgt)); });
+}
 }

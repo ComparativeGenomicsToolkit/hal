@@ -11,6 +11,9 @@
  * result is the aligned base pairs, as pieces.  These are HAL's mapUp / mapDown /
  * mapSelf semantics, on maximal runs rather than segments.
  *
+ * mappedSegments / extractBlocks / liftBlocks group those pieces into mapped blocks as
+ * HAL's BlockMapper does, for hal liftover's lines, hal paf and blockViz.
+ *
  * Writing BED as halLiftover does is in hal3BedLiftover.h.
  */
 #ifndef _HAL3LIFTOVER_H
@@ -129,6 +132,67 @@ void liftInterval(const Genome *src, uint32_t srcSeq, int64_t start, int64_t end
 /* Throws std::runtime_error unless limit is null, or the lowest common ancestor of src
  * and tgt, or above it. */
 void checkCoalescenceLimit(const Genome *src, const Genome *tgt, const Genome *limit);
+
+/* ------------------------------------------------ mapped blocks, as HAL's BlockMapper */
+
+/* A mapped segment, as HAL's MappedSegment: a target interval and a source interval,
+ * each with an orientation, in genome coordinates (inclusive ends). */
+struct MappedSeg {
+    int64_t tLo, tHi;
+    bool tRev;
+    int64_t sLo, sHi;
+    bool sRev;
+    uint32_t tSeq;
+    int64_t tStart() const { return tRev ? tHi : tLo; }   /* getStartPosition() */
+    int64_t tEnd() const { return tRev ? tLo : tHi; }     /* getEndPosition() */
+    int64_t sStart() const { return sRev ? sHi : sLo; }
+    int64_t sEnd() const { return sRev ? sLo : sHi; }
+    int64_t length() const { return tHi - tLo + 1; }
+    /* source and target run the same way, or opposite ways */
+    bool parallel() const { return tRev == sRev; }
+};
+
+/* MappedSegment::lessThan: target (low, high), then source; the order of a
+ * MappedSegmentSet */
+bool mappedSegLess(const MappedSeg &a, const MappedSeg &b);
+
+/* liftInterval's pieces of [start, end) of source sequence srcSeq as HAL's mapped
+ * segments (flip: as for a BED line on '-'), overlaps on the target broken as
+ * insertAndBreakOverlaps breaks them, in mappedSegLess order */
+std::vector<MappedSeg> mappedSegments(const Genome *src, uint32_t srcSeq, int64_t start, int64_t end, const Genome *tgt,
+                                      bool dupes, const Genome *coalescenceLimit, CursorCache &cursors, bool flip);
+
+/* The loop over a MappedSegmentSet with BlockMapper::extractSegment: emit(fragments) for
+ * each mapped block, fragments the indices in segs of its segments, first to last, each
+ * continuing the one before it on both genomes (so all on one target sequence).  As
+ * blockViz calls it: paralogous (one flag per segment) keeps a segment in HAL's paraSet
+ * from joining one that is not, and no segment joins across a source position in
+ * sourceCuts. */
+void extractBlocks(const std::vector<MappedSeg> &segs, const std::function<void(const std::vector<size_t> &)> &emit,
+                   const std::vector<bool> *paralogous = nullptr, const std::set<int64_t> *sourceCuts = nullptr);
+
+/* One ungapped block of halLiftover's mapping: source sequence bases [srcStart,
+ * srcStart+length) against target sequence tgtSeq's [tgtStart, tgtStart+length), the
+ * first with the last when reversed (sequence coordinates). */
+struct LiftBlock {
+    int64_t srcStart;
+    uint32_t tgtSeq;
+    int64_t tgtStart;
+    int64_t length;
+    bool reversed;
+};
+
+/* The block of fragments (extractBlocks) of segs, in the source's sequence srcSeq */
+LiftBlock liftBlockOf(const std::vector<MappedSeg> &segs, const std::vector<size_t> &fragments, const Genome *src,
+                      uint32_t srcSeq, const Genome *tgt);
+
+/* The blocks of [start, end) of source sequence srcSeq lifted to tgt, as hal liftover
+ * makes them for a block of a BED12 line on '+' (and --outPSL writes them): liftInterval's
+ * pieces, overlaps on the target broken (insertAndBreakOverlaps), joined where they
+ * continue one another on both genomes (BlockMapper::extractSegment).  Appended to out,
+ * in halLiftover's order. */
+void liftBlocks(const Genome *src, uint32_t srcSeq, int64_t start, int64_t end, const Genome *tgt, bool dupes,
+                const Genome *coalescenceLimit, CursorCache &cursors, std::vector<LiftBlock> &out);
 
 }
 
