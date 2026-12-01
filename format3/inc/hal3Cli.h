@@ -56,6 +56,18 @@ CoverageCounts countCoverage(const Alignment &alignment, const Genome *ref, cons
                              const CoverageOptions &opts);
 
 /* The commands. */
+/* hal liftover --wig (cmd_wig.cpp): a wig on src lifted to each target, each target base
+ * the maximum of the scores mapped to it.  Several targets: outPath is a directory. */
+struct WigLiftoverOptions {
+    bool dupes = true;
+    const Genome *coalescenceLimit = nullptr;
+    int decimals = -1;          /* below 0: %g */
+    bool bgzip = false, ucsc = false;
+    int64_t threads = 1;
+};
+void liftoverWig(const Alignment &alignment, const Genome *src, const std::string &wigPath, const std::vector<const Genome *> &targets,
+                 const std::string &outPath, const WigLiftoverOptions &opts);
+
 int main_convert(int argc, char **argv);
 int main_validate(int argc, char **argv);
 int main_liftover(int argc, char **argv);
@@ -64,6 +76,7 @@ int main_maf(int argc, char **argv);
 int main_fasta(int argc, char **argv);
 int main_stats(int argc, char **argv);
 int main_coverage(int argc, char **argv);
+int main_depth(int argc, char **argv);
 int main_pack(int argc, char **argv);
 int main_unpack(int argc, char **argv);
 int main_ls(int argc, char **argv);

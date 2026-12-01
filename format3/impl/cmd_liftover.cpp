@@ -9,6 +9,7 @@
 #include <fstream>
 #include <getopt.h>
 #include <iostream>
+#include <sstream>
 
 using namespace std;
 
@@ -31,20 +32,36 @@ static const char *LIFTOVER_USAGE =
     "  --append         append to tgtBed\n"
     "  --bedType N      number of standard BED columns (3 to 12); more are passed through.\n"
     "                   By default taken from the first line.\n"
+    "wig (halWiggleLiftover's job):\n"
+    "  --wig            srcBed is a wig on srcGenome (fixedStep or variableStep, span; gzip\n"
+    "                   read as such) and tgtBed a wig: each target base gets the maximum of\n"
+    "                   the scores lifted to it (negative scores kept), as fixedStep runs.\n"
+    "                   tgtGenome may be several, comma-separated: tgtBed is then a directory\n"
+    "                   (made if missing) holding GENOME.wig for each\n"
+    "  --decimals N     with --wig: digits after the point (default: %g, six significant)\n"
+    "  --bgzip          with --wig: BGZF output, whatever the name (a name ending .gz is too)\n"
+    "  --ucscSequenceNames  with --wig: name sequences genome.sequence\n"
+    "  --threads N      with --wig: threads for lifting and writing (default 1)\n"
     "  -h, --help\n";
 
 int main_liftover(int argc, char **argv) {
     return runCommand("liftover", [&]() {
-        bool noDupes = false, append = false, psl = false, pslWithName = false;
+        bool noDupes = false, append = false, psl = false, pslWithName = false, wig = false, wigOnly = false;
         int bedType = 0;
+        WigLiftoverOptions wo;
         string limitName;
-        enum { NO_DUPES = 1000, APPEND, BED_TYPE, COALESCENCE_LIMIT, OUT_PSL, OUT_PSL_WITH_NAME };
+        enum { NO_DUPES = 1000, APPEND, BED_TYPE, COALESCENCE_LIMIT, OUT_PSL, OUT_PSL_WITH_NAME, WIG, DECIMALS, BGZIP, UCSC, THREADS };
         static const option longOpts[] = {{"noDupes", no_argument, nullptr, NO_DUPES},
                                           {"coalescenceLimit", required_argument, nullptr, COALESCENCE_LIMIT},
                                           {"outPSL", no_argument, nullptr, OUT_PSL},
                                           {"outPSLWithName", no_argument, nullptr, OUT_PSL_WITH_NAME},
                                           {"append", no_argument, nullptr, APPEND},
                                           {"bedType", required_argument, nullptr, BED_TYPE},
+                                          {"wig", no_argument, nullptr, WIG},
+                                          {"decimals", required_argument, nullptr, DECIMALS},
+                                          {"bgzip", no_argument, nullptr, BGZIP},
+                                          {"ucscSequenceNames", no_argument, nullptr, UCSC},
+                                          {"threads", required_argument, nullptr, THREADS},
                                           {"help", no_argument, nullptr, 'h'},
                                           {nullptr, 0, nullptr, 0}};
         int c;
@@ -59,14 +76,47 @@ int main_liftover(int argc, char **argv) {
                 bedType = (int)parseInt("bedType", optarg);
                 if (bedType < 3 || bedType > 12) throw CliError("--bedType must be between 3 and 12");
                 break;
+            case WIG: wig = true; break;
+            case DECIMALS:
+                wo.decimals = (int)parseInt("decimals", optarg);
+                if (wo.decimals < 0 || wo.decimals > 9) throw CliError("--decimals must be between 0 and 9");
+                wigOnly = true;
+                break;
+            case BGZIP: wo.bgzip = wigOnly = true; break;
+            case UCSC: wo.ucsc = wigOnly = true; break;
+            case THREADS:
+                wo.threads = parseInt("threads", optarg);
+                if (wo.threads < 1) throw CliError("--threads must be positive");
+                wigOnly = true;
+                break;
             case 'h': cout << LIFTOVER_USAGE; return 0;
             default: throw CliError("bad option");
             }
         }
         if (argc - optind != 5) throw CliError("expected 5 arguments, got " + to_string(argc - optind));
+        if (wig && (psl || append || bedType)) throw CliError("--wig cannot be used with --outPSL, --append or --bedType");
+        if (wigOnly && !wig) throw CliError("--decimals, --bgzip, --ucscSequenceNames and --threads are for --wig");
         string dir = argv[optind], srcName = argv[optind + 1], srcBed = argv[optind + 2], tgtName = argv[optind + 3],
                tgtBed = argv[optind + 4];
         Alignment alignment(dir);
+        if (wig) {
+            const Genome *src = alignment.genome(srcName);
+            if (!src) throw runtime_error("srcGenome, " + srcName + ", not found in alignment");
+            vector<const Genome *> tgts;
+            stringstream ss(tgtName);
+            for (string t; getline(ss, t, ',');) {
+                if (t.empty()) continue;
+                const Genome *g = alignment.genome(t);
+                if (!g) throw runtime_error("tgtGenome, " + t + ", not found in alignment");
+                tgts.push_back(g);
+            }
+            if (tgts.empty()) throw CliError("no tgtGenome");
+            wo.dupes = !noDupes;
+            if (!limitName.empty() && !(wo.coalescenceLimit = alignment.genome(limitName)))
+                throw runtime_error("coalescence limit genome " + limitName + " not found in alignment");
+            liftoverWig(alignment, src, srcBed == "stdin" ? string("-") : srcBed, tgts, tgtBed, wo);
+            return 0;
+        }
         const Genome *src = alignment.genome(srcName), *tgt = alignment.genome(tgtName);
         if (!src) throw runtime_error("srcGenome, " + srcName + ", not found in alignment");
         if (!tgt) throw runtime_error("tgtGenome, " + tgtName + ", not found in alignment");

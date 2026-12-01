@@ -13,6 +13,11 @@
 #     a pack and a directory give the same output as the local files
 #   - blockViz (the browser's C interface) on format 3 gives HDF5's species, chromosomes,
 #     DNA and coalescence limits, and its blocks' aligned bases, on threads too
+#   - hal depth gives halAlignmentDepth's wigs byte for byte; --copies and --onlyOrthologs
+#     match the universal columns and hal2maf --onlyOrthologs
+#   - hal liftover --wig gives each target base the maximum of what hal liftover maps
+#     there (any pair of genomes, negative scores kept), and halWiggleLiftover's values
+#     where that works (a lineage, scores of zero or more)
 #
 # usage: format3Test.sh BINDIR
 set -u
@@ -1712,6 +1717,219 @@ PYEOF
         test "$("$BIN/hal" coverage "$A" "$ref" --numSamples 5000 --seed 3 | awk -F', ' 'NR>1 && $2>5000' | wc -l)" -eq 0
     check "--threads 3: the same tables, exact and sampled, by sequence" \
         sh -c "for o in '' '--numSamples 5000 --seed 3' '--bySequence'; do '$BIN/hal' coverage '$A' '$ref' \$o >'$TMP/c1.txt' && '$BIN/hal' coverage '$A' '$ref' \$o --threads 3 --chunk 3000 | cmp -s - '$TMP/c1.txt' || exit 1; done"
+fi
+
+echo "hal depth against halAlignmentDepth:"
+if [ ! -x "$BIN/halAlignmentDepth" ] || [ ! -x "$BIN/halStats" ] || [ ! -x "$BIN/hal2maf" ]; then
+    echo "  skip (needs halAlignmentDepth, halStats and hal2maf: build the alignmentDepth, stats and maf modules)"
+else
+    # The wig must be byte-identical to halAlignmentDepth's, by default and with
+    # --countDupes and the options (halRandGen genomes have one sequence each: genome
+    # ranges across sequences were checked on evolver by hand).  --step is left with a
+    # range it does not divide, where halAlignmentDepth prints one value past the end.
+    nsame=0; ncase=0
+    dcase() {   # dcase H A GENOME [options]
+        local h=$1 a=$2 g=$3; shift 3
+        ncase=$((ncase + 1))
+        "$BIN/halAlignmentDepth" "$h" "$g" "$@" >"$TMP/dep.old" 2>/dev/null
+        if "$BIN/hal" depth "$a" "$g" "$@" >"$TMP/dep.new" 2>"$TMP/dep.err" && cmp -s "$TMP/dep.old" "$TMP/dep.new" && [ -s "$TMP/dep.new" ]; then
+            nsame=$((nsame + 1))
+        else
+            echo "  FAIL hal depth $g $*: differs from halAlignmentDepth"; fails=$((fails + 1))
+        fi
+    }
+    for seed in 1 7 23; do
+        H="$TMP/r$seed.hdf5.hal"; A="$TMP/r$seed.hdf5"
+        root=$("$BIN/halStats" --root "$H")
+        dleaf=$("$BIN/halStats" "$H" | awk -F', ' 'NR>2 && NF>2 && $2==0 {print $1; exit}')
+        dmid=$("$BIN/halStats" "$H" | awk -F', ' -v r="$root" 'NR>2 && NF>2 && $2 ~ /^[0-9]+$/ && $2>0 && $1!=r {print $1; exit}')
+        for g in "$dleaf" "$dmid" "$root"; do
+            dcase "$H" "$A" "$g"
+            dcase "$H" "$A" "$g" --countDupes
+        done
+    done
+    H="$TMP/r7.hdf5.hal"; A="$TMP/r7.hdf5"
+    root=$("$BIN/halStats" --root "$H")
+    dleaf=$("$BIN/halStats" "$H" | awk -F', ' 'NR>2 && NF>2 && $2==0 {print $1; exit}')
+    dmid=$("$BIN/halStats" "$H" | awk -F', ' -v r="$root" 'NR>2 && NF>2 && $2 ~ /^[0-9]+$/ && $2>0 && $1!=r {print $1; exit}')
+    dgenomes=($("$BIN/halStats" --genomes "$H"))
+    for o in "" --countDupes; do
+        dcase "$H" "$A" "$dleaf" --noAncestors $o
+        dcase "$H" "$A" "$dleaf" --targetGenomes "${dgenomes[2]},${dgenomes[5]}" $o
+        dcase "$H" "$A" "$dleaf" --rootGenome "${dgenomes[1]}" $o
+    done
+    dcase "$H" "$A" "$dleaf" --start 1000 --length 5000
+    dcase "$H" "$A" "$dleaf" --step 7 --length 7001
+    [ $nsame -eq $ncase ] && echo "  ok   $ncase wigs byte-identical to halAlignmentDepth's (leaf, internal genome, root; --countDupes, --noAncestors, --targetGenomes, --rootGenome, ranges, --step)"
+
+    "$BIN/hal" depth "$A" "$dleaf" >"$TMP/dep1.wig"
+    check "--threads 3 with small chunks: the same wig" \
+        bash -c "'$BIN/hal' depth '$A' '$dleaf' --threads 3 --chunk 3000 | cmp -s - '$TMP/dep1.wig'"
+    check "--bedGraph is the wig's runs" bash -c "'$BIN/hal' depth '$A' '$dleaf' --bedGraph --threads 3 --chunk 3000 |
+        awk '{for (i = \$2; i < \$3; i++) print \$4}' | cmp -s - <(grep -v '^fixedStep' '$TMP/dep1.wig')"
+    "$BIN/hal" depth "$A" "$dleaf" --threads 3 --outWiggle "$TMP/dep1.wig.gz"
+    check "a .gz output is the wig, BGZF" bash -c "gzip -dc '$TMP/dep1.wig.gz' | cmp -s - '$TMP/dep1.wig'"
+
+    # the new modes, against what they mean: --copies is the number of the reference's own
+    # bases in the base's universal column (hal columns); --onlyOrthologs the genomes
+    # (and bases) in the base's hal2maf --onlyOrthologs column
+    cat >"$TMP/depcheck.py" <<'PYEOF'
+import sys, collections
+def wig(path):
+    out, seq, pos = {}, None, 0
+    for line in open(path):
+        if line.startswith("fixedStep"):
+            d = dict(kv.split("=") for kv in line.split()[1:]); seq, pos = d["chrom"], int(d["start"]) - 1
+        else:
+            out[(seq, pos)] = int(line); pos += 1
+    return out
+mode, ref = sys.argv[1], sys.argv[2]
+want = {}
+if mode == "copies":         # argv[3]: hal columns output
+    for line in open(sys.argv[3]):
+        es = [e.split("|") for e in line.rstrip("\n").split("\t")[2:]]
+        mine = [e for e in es if e[0].split(".", 1)[0] == ref]
+        for e in mine: want[(e[0].split(".", 1)[1], int(e[1]))] = len(mine)
+    got = wig(sys.argv[4])
+else:                        # argv[3]: mafcols.py lines of hal2maf --onlyOrthologs
+    genomes, bases, anchors = collections.defaultdict(set), collections.Counter(), set()
+    for line in open(sys.argv[3]):
+        f = line.rstrip("\n").split("\t")
+        if f[0] == "REF":
+            anchors.add((f[1], int(f[2]))); continue
+        k = (f[0], int(f[1])); g = f[2].split(".", 1)[0]
+        bases[k] += 1
+        if g != ref: genomes[k].add(g)
+    for k in anchors: want[k] = len(genomes[k]) if mode == "genomes" else bases[k]
+    got = {(s.split(".", 1)[-1] if s.startswith(ref + ".") else s, p): v for (s, p), v in wig(sys.argv[4]).items()}
+    want = {(s.split(".", 1)[-1] if s.startswith(ref + ".") else s, p): v for (s, p), v in want.items()}
+print("ok" if want and got == want else "DIFFERENT %d %d %d" % (len(want), len(got), sum(1 for k in got if want.get(k) == got[k])))
+PYEOF
+    "$BIN/hal" columns "$A" "$TMP/dep.cols" --leafInsertions --noAncestorBases >/dev/null 2>&1
+    for g in "$dleaf" "$dmid"; do
+        "$BIN/hal" depth "$A" "$g" --copies >"$TMP/dep.cp"
+        check "--copies on $g: the reference's own bases in each base's universal column" \
+            test "$(python3 "$TMP/depcheck.py" copies "$g" "$TMP/dep.cols" "$TMP/dep.cp")" = ok
+    done
+    "$BIN/hal2maf" "$H" "$TMP/dep.maf" --refGenome "$dleaf" --onlyOrthologs 2>/dev/null
+    python3 "$TMP/mafcols.py" "$TMP/dep.maf" >"$TMP/dep.mafcols"
+    "$BIN/hal" depth "$A" "$dleaf" --onlyOrthologs >"$TMP/dep.or"
+    "$BIN/hal" depth "$A" "$dleaf" --onlyOrthologs --countDupes >"$TMP/dep.ord"
+    check "--onlyOrthologs: the genomes in each base's hal2maf --onlyOrthologs column" \
+        test "$(python3 "$TMP/depcheck.py" genomes "$dleaf" "$TMP/dep.mafcols" "$TMP/dep.or")" = ok
+    check "--onlyOrthologs --countDupes: the bases in it" \
+        test "$(python3 "$TMP/depcheck.py" bases "$dleaf" "$TMP/dep.mafcols" "$TMP/dep.ord")" = ok
+    refuses "--copies with --countDupes" "$BIN/hal" depth "$A" "$dleaf" --copies --countDupes
+    refuses "--targetGenomes with --rootGenome" "$BIN/hal" depth "$A" "$dleaf" --targetGenomes "${dgenomes[2]}" --rootGenome "${dgenomes[1]}"
+    refuses "--bedGraph with --step 2" "$BIN/hal" depth "$A" "$dleaf" --bedGraph --step 2
+    refuses "--noAncestors on an ancestor" "$BIN/hal" depth "$A" "$dmid" --noAncestors
+    refuses "a range past the end" "$BIN/hal" depth "$A" "$dleaf" --start 1 --length 100000000
+fi
+
+echo "hal liftover --wig (halWiggleLiftover's job):"
+if [ ! -x "$BIN/halWiggleLiftover" ] || [ ! -x "$BIN/halStats" ]; then
+    echo "  skip (needs halWiggleLiftover and halStats: build the liftover and stats modules)"
+else
+    # The oracle, for any pair: hal liftover of each scored base as a one-base BED line
+    # (its score the name), then the maximum per target base.  halWiggleLiftover itself
+    # only between an ancestor and a descendant, with scores of zero or more: it fails
+    # between genomes not on one lineage and turns negative scores into 0.
+    cat >"$TMP/wlmk.py" <<'PYEOF'
+import sys, random
+seq, length, seed, neg = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4] == "1"
+rnd, pos, vals = random.Random(seed), 0, {}
+while pos < length:
+    pos += rnd.randint(0, 3000)
+    n = rnd.randint(1, 5000)
+    for p in range(pos, min(pos + n, length)): vals[p] = round(rnd.uniform(-5 if neg else 0, 5), 3)
+    pos += n
+prev, wig, bed, var = None, open(sys.argv[5] + ".wig", "w"), open(sys.argv[5] + ".bed", "w"), open(sys.argv[5] + ".var.wig", "w")
+var.write("variableStep chrom=%s\n" % seq)
+ps = sorted(vals)
+i = 0
+while i < len(ps):
+    p = ps[i]
+    if prev is None or p != prev + 1: wig.write("fixedStep chrom=%s start=%d step=1\n" % (seq, p + 1))
+    wig.write("%g\n" % vals[p]); bed.write("%s\t%d\t%d\t%g\n" % (seq, p, p + 1, vals[p])); prev = p
+    # the variableStep copy: two equal neighbours as one line with span 2
+    if i + 1 < len(ps) and ps[i + 1] == p + 1 and vals[ps[i + 1]] == vals[p]:
+        var.write("variableStep chrom=%s span=2\n%d\t%g\nvariableStep chrom=%s span=1\n" % (seq, p + 1, vals[p], seq))
+        prev = p + 1; wig.write("%g\n" % vals[p]); bed.write("%s\t%d\t%d\t%g\n" % (seq, p + 1, p + 2, vals[p])); i += 2
+    else:
+        var.write("%d\t%g\n" % (p + 1, vals[p])); i += 1
+PYEOF
+    cat >"$TMP/wlcmp.py" <<'PYEOF'
+import sys
+def wig(path):
+    out, seq, pos = {}, None, 0
+    for line in open(path):
+        f = line.split()
+        if not f: continue
+        if f[0] == "fixedStep":
+            d = dict(kv.split("=") for kv in f[1:]); seq, pos = d["chrom"], int(d["start"]) - 1
+        else:
+            out[(seq, pos)] = float(f[0]); pos += 1
+    return out
+mode, x, y = sys.argv[1:4]
+if mode == "bed":     # x: lifted one-base BED lines; y: the wig
+    a = {}
+    for l in open(x):
+        f = l.split("\t"); v = float(f[3])
+        for p in range(int(f[1]), int(f[2])):
+            if (f[0], p) not in a or v > a[(f[0], p)]: a[(f[0], p)] = v
+else:                 # two wigs
+    a = wig(x)
+b = wig(y)
+ok = a and set(a) == set(b) and all(abs(a[k] - b[k]) <= 1e-4 for k in a)
+print("ok" if ok else "DIFFERENT %d %d" % (len(a), len(b)))
+PYEOF
+    H="$TMP/r7.hdf5.hal"; A="$TMP/r7.hdf5"
+    wlroot=$("$BIN/halStats" --root "$H")
+    wlleaves=($("$BIN/halStats" "$H" | awk -F', ' 'NR>2 && NF>2 && $2==0 {print $1}'))
+    wlsrc=${wlleaves[0]}
+    wlparent=$("$BIN/halStats" --parent "$wlsrc" "$H")
+    wlseq=$("$BIN/halStats" --sequenceStats "$wlsrc" "$H" | awk -F', ' 'NR==2 {print $1}')
+    wllen=$("$BIN/halStats" --sequenceStats "$wlsrc" "$H" | awk -F', ' 'NR==2 {print $2}')
+    python3 "$TMP/wlmk.py" "$wlseq" "$wllen" 5 1 "$TMP/wl"
+    wlok=0; wln=0
+    for wltgt in "$wlparent" "$wlroot" "${wlleaves[1]}" "${wlleaves[${#wlleaves[@]}-1]}" "$wlsrc"; do
+        for wlnd in "" --noDupes; do
+            wln=$((wln + 1))
+            "$BIN/hal" liftover "$A" "$wlsrc" "$TMP/wl.bed" "$wltgt" "$TMP/wl.lifted" $wlnd 2>/dev/null
+            "$BIN/hal" liftover --wig "$A" "$wlsrc" "$TMP/wl.wig" "$wltgt" "$TMP/wl.out" $wlnd 2>/dev/null
+            if [ "$(python3 "$TMP/wlcmp.py" bed "$TMP/wl.lifted" "$TMP/wl.out")" = ok ]; then wlok=$((wlok + 1));
+            else echo "  FAIL $wlsrc to $wltgt $wlnd: not the maximum of the scores hal liftover maps"; fails=$((fails + 1)); fi
+        done
+    done
+    [ $wlok -eq $wln ] && echo "  ok   $wln lifts (parent, root, two leaves, itself; with and without --noDupes): the maximum of what hal liftover maps, negative scores kept"
+    # halWiggleLiftover on a lineage, scores of zero or more
+    python3 "$TMP/wlmk.py" "$wlseq" "$wllen" 6 0 "$TMP/wp"
+    wlpseq=$("$BIN/halStats" --sequenceStats "$wlparent" "$H" | awk -F', ' 'NR==2 {print $1}')
+    wlplen=$("$BIN/halStats" --sequenceStats "$wlparent" "$H" | awk -F', ' 'NR==2 {print $2}')
+    python3 "$TMP/wlmk.py" "$wlpseq" "$wlplen" 7 0 "$TMP/wq"
+    wlok=0
+    while read -r wlfrom wlin wlto; do
+        "$BIN/halWiggleLiftover" "$H" "$wlfrom" "$wlin" "$wlto" "$TMP/wl.old" 2>/dev/null
+        "$BIN/hal" liftover --wig "$A" "$wlfrom" "$wlin" "$wlto" "$TMP/wl.new" 2>/dev/null
+        [ "$(python3 "$TMP/wlcmp.py" wig "$TMP/wl.old" "$TMP/wl.new")" = ok ] && wlok=$((wlok + 1))
+    done <<EOF
+$wlsrc $TMP/wp.wig $wlparent
+$wlsrc $TMP/wp.wig $wlroot
+$wlparent $TMP/wq.wig $wlsrc
+EOF
+    check "halWiggleLiftover's values on a lineage (up, to the root, down)" test $wlok -eq 3
+    "$BIN/hal" liftover --wig "$A" "$wlsrc" "$TMP/wl.wig" "${wlleaves[1]}" "$TMP/wl.f" 2>/dev/null
+    check "variableStep (with span) gives what fixedStep gives" \
+        bash -c "'$BIN/hal' liftover --wig '$A' '$wlsrc' '$TMP/wl.var.wig' '${wlleaves[1]}' - 2>/dev/null | cmp -s - '$TMP/wl.f' && grep -q 'span=2' '$TMP/wl.var.wig'"
+    check "--threads 3: the same bytes" \
+        bash -c "'$BIN/hal' liftover --wig '$A' '$wlsrc' '$TMP/wl.wig' '${wlleaves[1]}' - --threads 3 2>/dev/null | cmp -s - '$TMP/wl.f'"
+    check "several targets: a directory of the same wigs; .gz is BGZF" \
+        bash -c "'$BIN/hal' liftover --wig '$A' '$wlsrc' '$TMP/wl.wig' '${wlleaves[1]},$wlroot' '$TMP/wldir' --bgzip 2>/dev/null &&
+                 gzip -dc '$TMP/wldir/${wlleaves[1]}.wig.gz' | cmp -s - '$TMP/wl.f' && test -s '$TMP/wldir/$wlroot.wig.gz'"
+    check "stdin in, stdout out" bash -c "'$BIN/hal' liftover --wig '$A' '$wlsrc' stdin '${wlleaves[1]}' stdout <'$TMP/wl.wig' 2>/dev/null | cmp -s - '$TMP/wl.f'"
+    refuses "--wig with --outPSL" "$BIN/hal" liftover --wig --outPSL "$A" "$wlsrc" "$TMP/wl.wig" "$wlroot" "$TMP/x.out"
+    refuses "--threads without --wig" "$BIN/hal" liftover --threads 2 "$A" "$wlsrc" "$TMP/wl.bed" "$wlroot" "$TMP/x.out"
+    refuses "a wig naming another genome's sequence" "$BIN/hal" liftover --wig "$A" "$wlparent" "$TMP/wl.wig" "$wlroot" "$TMP/x.out"
 fi
 
 echo "single file (pack):"

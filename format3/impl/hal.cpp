@@ -30,6 +30,7 @@ const Command COMMANDS[] = {
     {"fasta", "export genome sequences as FASTA", hal3::main_fasta},
     {"stats", "facts about an alignment: tree, genomes, sequences, runs", hal3::main_stats},
     {"coverage", "how much of a genome each leaf genome covers, and how many times", hal3::main_coverage},
+    {"depth", "per base of a genome, how many other genomes align to it (a wig)", hal3::main_depth},
     {"pack", "write an alignment as a single file (or compact one)", hal3::main_pack},
     {"unpack", "write an alignment as a directory", hal3::main_unpack},
     {"ls", "list an alignment's members", hal3::main_ls},
