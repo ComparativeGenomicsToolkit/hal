@@ -64,13 +64,18 @@ struct Cursor {
     }
 };
 
+// A stream is kept deflated only where that makes it smaller, so the output buffer is the
+// input's size and a stream that does not finish inside it is stored as it is.  deflate
+// returns Z_OK, not Z_STREAM_END, when its output exactly fills the buffer, so a buffer of
+// deflateBound bytes fails on a stream that deflates to exactly the bound (liftmap's writer
+// hit one); with the input's size, every stream that shrinks finishes with room to spare.
 string deflateRaw(const string &in, uint8_t &coding) {
     coding = 0;
-    if (in.empty()) return in;
+    if (in.size() < 2) return in;
     z_stream z;
     memset(&z, 0, sizeof z);
     if (deflateInit2(&z, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) throw runtime_error("deflateInit2 failed");
-    string out(deflateBound(&z, (uLong)in.size()), '\0');
+    string out(in.size(), '\0');
     z.next_in = (Bytef *)in.data();
     z.avail_in = (uInt)in.size();
     z.next_out = (Bytef *)&out[0];
@@ -78,6 +83,7 @@ string deflateRaw(const string &in, uint8_t &coding) {
     int rc = deflate(&z, Z_FINISH);
     size_t n = z.total_out;
     deflateEnd(&z);
+    if (rc == Z_OK || rc == Z_BUF_ERROR) return in;
     if (rc != Z_STREAM_END) throw runtime_error("deflate failed");
     if (n >= in.size()) return in;
     out.resize(n);
