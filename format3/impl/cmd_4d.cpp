@@ -268,6 +268,9 @@ vector<Codon> readCodons(const string &path, const Genome *g, AnnStats &st) {
         for (const string &id : ids) tx[id].push_back(s);
     }
     gzclose(f);
+    /* a genePred, BED or the like has no 9-column CDS lines: say so rather than find no codons */
+    if (st.cdsLines == 0)
+        throw runtime_error(path + " has no CDS records: hal 4d reads GFF3 or GTF (convert genePred with genePredToGtf)");
 
     vector<Codon> codons;
     for (auto &t : tx) {

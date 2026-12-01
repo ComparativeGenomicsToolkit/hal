@@ -17,7 +17,7 @@ namespace hal3 {
 
 static const char *MAF_USAGE =
     "usage: hal maf [options] <alignment> <out.maf>\n"
-    "MAF (or TAF) blocks anchored on a reference genome.  out.maf may be stdout.  The name picks\n"
+    "MAF (or TAF) blocks anchored on a reference genome.  out.maf may be stdout (or -).  The name picks\n"
     "the format: .taf or .taf.gz is TAF, anything else MAF; .gz is BGZF-compressed (readable by\n"
     "gzip, indexable by taffy index), anything else plain.  Every column holding a reference\n"
     "base is hal2maf's; blocks are cut differently (see --breakFrac, --gapBudget) and joined\n"
@@ -206,6 +206,7 @@ int main_maf(int argc, char **argv) {
         }
         if (bgzip && uncompressed) throw CliError("--bgzip and --uncompressed cannot be combined");
         string dir = argv[optind], outPath = argv[optind + 1];
+        if (outPath == "-") outPath = "stdout";   /* as hal wig and hal paf take it */
         auto endsWith = [](const string &s, const string &t) { return s.size() >= t.size() && !s.compare(s.size() - t.size(), t.size(), t); };
         bool gz = endsWith(outPath, ".gz");
         format.bgzf = bgzip || (gz && !uncompressed);
@@ -250,9 +251,14 @@ int main_maf(int argc, char **argv) {
             ifstream bed(bedPath);
             if (!bed) throw runtime_error("cannot open " + bedPath);
             string line;
+            /* a track or browser line is that word alone or followed by a space: a sequence can be
+             * named track1 */
+            auto header = [&](const string &word) {
+                return !line.compare(0, word.size(), word) &&
+                       (line.size() == word.size() || line[word.size()] == ' ' || line[word.size()] == '\t');
+            };
             while (getline(bed, line)) {
-                if (line.empty() || line[0] == '#' || !line.compare(0, 5, "track") || !line.compare(0, 7, "browser"))
-                    continue;
+                if (line.empty() || line[0] == '#' || header("track") || header("browser")) continue;
                 stringstream ss(line);
                 string chrom;
                 int64_t s, e;

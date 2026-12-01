@@ -485,6 +485,9 @@ PYEOF
     done
     total() { "$BIN/hal" maf "$TMP/r7.hdf5" stdout --refGenome "$deep" --joinGap 0 --noDna "$@" 2>/dev/null | awk '/^s/ {t+=$4} END {print t}'; }
     check "reference $deep, chunks of 97 bases: the same aligned bases as one chunk" test "$(total)" = "$(total --chunk 97)"
+    absbin=$(cd "$BIN" && pwd)
+    check "out.maf - is stdout" bash -c "cd '$TMP' && '$absbin/hal' maf '$TMP/r7.hdf5' - --refGenome '$deep' --joinGap 0 --noDna >'$TMP/dash.maf' 2>/dev/null &&
+        ! test -e '$TMP/-' && cmp '$TMP/dash.maf' <('$absbin/hal' maf '$TMP/r7.hdf5' stdout --refGenome '$deep' --joinGap 0 --noDna 2>/dev/null)"
 
     # insertion columns (--joinGap, on by default): valid MAF; no inserted base also in
     # a reference column or twice in one column; every pair of bases sharing an
@@ -1606,6 +1609,9 @@ PYEOF
 check "--sample 20, 60 and 500: the sites that hash lowest without --sample; the repeated annotation tests nothing again; a warning when there are fewer than N" \
     bash -c "python3 '$TMP/sample.py' '$TMP/sall.sites' 20 '$TMP/s20.sites' 60 '$TMP/s60.sites' 500 '$TMP/s500.sites' && ! grep -q warning '$TMP/s20.err' && grep -q 'warning: [0-9]* sites, not 500' '$TMP/s500.err'"
 refuses "hal 4d with an ancestor's annotation" "$BIN/hal" 4d "$A" "$TMP/x.ss" "Genome_1=$TMP/g10.gff3"
+# a genePred (or anything else that is not GFF3 or GTF) has no CDS records: refused, not an empty SS
+printf 'tx1\tGenome_10_seq\t+\t0\t300\t0\t300\t1\t0,\t300,\n' >"$TMP/g10.gp"
+refuses "hal 4d with a genePred: no CDS records" "$BIN/hal" 4d "$A" "$TMP/x.ss" "Genome_10=$TMP/g10.gp"
 
 echo "hal fasta against hal2fasta:"
 if [ ! -x "$BIN/hal2fasta" ] || [ ! -x "$BIN/halStats" ]; then
