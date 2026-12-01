@@ -3,7 +3,7 @@ include ${rootDir}/include.mk
 modObjDir = ${objDir}/format3
 
 # liftmap and twobit64: the submodules, or sibling checkouts (see include.mk).  liftmap
-# built with HTTP=1 needs libcurl.
+# built with HTTP reads (HTTP=1, below) needs libcurl, linked when the library has it.
 inclSpec += -I${liftmapDir}/src -I${twobit64Dir}/src
 format3Libs = ${libHal3} ${twobit64Dir}/libtwobit64.a ${liftmapDir}/libliftmap.a
 format3LDLIBS = -lz -lpthread $(shell nm ${liftmapDir}/libliftmap.a 2>/dev/null | grep -q ' U curl_easy_init' && echo -lcurl)
@@ -41,18 +41,33 @@ LDLIBS += ${format3LDLIBS}
 # a plain C++ compiler for linking without HDF5 (no h5c++ wrapper)
 hal3CXX ?= c++
 
+# HTTP(S) reads, through liftmap's libcurl backend: on when a program calling libcurl
+# compiles and links with the compiler and flags that link bin/hal, so a -static build
+# with no static libcurl leaves it off.  HTTP=1 or HTTP=0 decides instead.  (\043 is #,
+# which make versions read differently inside a function call.)
+ifeq ($(origin HTTP),undefined)
+hal3LinkCXX = $(if $(filter 1,${hal3Hdf5}),${CXX} ${CXXFLAGS},${hal3CXX})
+HTTP := $(shell d=$$(mktemp -d) && printf '\043include <curl/curl.h>\nint main() { return curl_easy_init() == 0; }\n' >$$d/t.cpp && \
+          ${hal3LinkCXX} $$d/t.cpp -o $$d/t -lcurl ${LIBS} >/dev/null 2>&1 && echo 1 || echo 0; rm -rf $$d)
+endif
+
 all : libs progs
 libs: ${libHal3}
 progs: ${progs}
 
-# liftmap and twobit64, built here if they are not: liftmap without its HTTP backend
-# (libcurl) unless HTTP=1
-${liftmapDir}/libliftmap.a:
+# liftmap and twobit64, built here.  liftmap is rebuilt whenever its sources or the HTTP
+# choice change: the stamp holds the choice and is rewritten (so newer than the library)
+# only when it changes.  It is written while the makefile is read, not by a rule, since
+# include.mk's .SECONDARY makes make skip a missing stamp rather than create it.
+liftmapHttpStamp = ${modObjDir}/liftmap.http
+$(shell mkdir -p ${modObjDir} && { [ "$$(cat ${liftmapHttpStamp} 2>/dev/null)" = "${HTTP}" ] || echo "${HTTP}" >${liftmapHttpStamp}; })
+${liftmapDir}/libliftmap.a: $(wildcard ${liftmapDir}/Makefile ${liftmapDir}/src/*.c ${liftmapDir}/src/*.h) ${liftmapHttpStamp}
 	@test -f ${liftmapDir}/src/liftmap.h || { echo "format3 needs liftmap: git submodule update --init (or set liftmapDir)" >&2; false; }
-	cd ${liftmapDir} && ${MAKE} libliftmap.a CFLAGS="-std=c99 -O2 -g" $(if $(filter 1,${HTTP}),HTTP=1)
-${twobit64Dir}/libtwobit64.a: ${liftmapDir}/libliftmap.a
+	cd ${liftmapDir} && ${MAKE} -B libliftmap.a CFLAGS="-std=c99 -O2 -g" HTTP=${HTTP}
+# twobit64 uses liftmap's headers (lmap_io), not its library
+${twobit64Dir}/libtwobit64.a: $(wildcard ${twobit64Dir}/Makefile ${twobit64Dir}/src/*.c ${twobit64Dir}/src/*.h ${liftmapDir}/src/*.h)
 	@test -f ${twobit64Dir}/src/twobit64.h || { echo "format3 needs twobit64: git submodule update --init (or set twobit64Dir)" >&2; false; }
-	cd ${twobit64Dir} && ${MAKE} libtwobit64.a CFLAGS="-std=c99 -O2 -g" LIFTMAP_DIR=$(abspath ${liftmapDir})
+	cd ${twobit64Dir} && ${MAKE} -B libtwobit64.a CFLAGS="-std=c99 -O2 -g" LIFTMAP_DIR=$(abspath ${liftmapDir})
 
 # the command table, with and without convert
 ${modObjDir}/impl/hal_convert.o: impl/hal.cpp
@@ -82,7 +97,7 @@ ${modObjDir}/shared/%.o: ${rootDir}/api/impl/%.cpp
 	${CXX} ${CXXFLAGS} ${inclSpec} -c $< -o $@
 
 clean :
-	rm -f ${libHal3} ${objs} ${halShared_objs} ${progs} ${depends} ${binDir}/hal3PackTest
+	rm -f ${libHal3} ${objs} ${halShared_objs} ${progs} ${depends} ${binDir}/hal3PackTest ${liftmapHttpStamp}
 
 ${binDir}/hal3PackTest: tests/packTest.cpp ${format3Libs}
 	@mkdir -p $(dir $@)

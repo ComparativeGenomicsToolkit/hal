@@ -354,11 +354,15 @@ class DirStore : public Store {
 unique_ptr<Store> Store::open(const string &path, size_t maxOpenFiles) {
     if (isUrl(path)) {
         /* a pack, or else a directory */
+        errno = 0;
         if (lmap_io *io = openPathIo(path)) {
             char head[8];
             if (lmap_io_size(io) >= (int64_t)HEADER_BYTES && lmap_pread(io, head, 0, 8) == 0 && !memcmp(head, PACK_MAGIC, 8))
                 return unique_ptr<Store>(new PackStore(path, io));
             lmap_io_close(io);
+        } else if (errno == ENOSYS) {
+            /* liftmap built without its libcurl backend */
+            throw runtime_error("cannot open " + path + ": this hal was built without HTTP support (libcurl)");
         }
         return unique_ptr<Store>(new DirStore(path, maxOpenFiles));
     }

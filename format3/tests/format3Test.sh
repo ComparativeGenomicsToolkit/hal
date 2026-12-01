@@ -9,12 +9,15 @@
 #   - hal validate catches corruption, missing and orphaned files, a swapped genome
 #     file, a wrong parent, and a mis-ordered roster
 #   - hal convert --checkOnly catches a genome's DNA replaced by another's
+#   - over HTTP (a local range server; skipped when hal was built without libcurl),
+#     a pack and a directory give the same output as the local files
 #
 # usage: format3Test.sh BINDIR
 set -u
 BIN=${1:-../bin}
 TMP=$(mktemp -d -t format3Test.XXXXXX)
-trap 'rm -rf "$TMP"' EXIT
+httpServer=
+trap '[ -n "$httpServer" ] && kill $httpServer 2>/dev/null; rm -rf "$TMP"' EXIT
 fails=0
 check() {   # check "what" command...
     local what=$1; shift
@@ -1735,6 +1738,66 @@ if [ -x "$BIN/hal3PackTest" ]; then
     cp "$P" "$TMP/crash.hal"
     check "commit protocol: abandoned update, damaged slot, torn index, interrupted create, two writers" \
         "$BIN/hal3PackTest" "$TMP/crash.hal"
+fi
+
+echo "over HTTP (a local server answering range requests):"
+if [ -x "$BIN/halStats" ] && command -v python3 >/dev/null 2>&1; then
+    # serves $TMP; logs the bytes of each range request
+    python3 - "$TMP" "$TMP/http.port" "$TMP/http.log" >/dev/null 2>&1 <<'EOF' &
+import http.server, os, sys
+root, portfile, log = sys.argv[1:4]
+class H(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *a, **k): super().__init__(*a, directory=root, **k)
+    def log_message(self, *a): pass
+    def do_GET(self):
+        rng, path = self.headers.get('Range'), self.translate_path(self.path)
+        if not rng or not os.path.isfile(path):
+            return super().do_GET()
+        size = os.path.getsize(path)
+        lo, hi = rng.split('=')[1].split('-')
+        lo, hi = int(lo), min(int(hi) if hi else size - 1, size - 1)
+        with open(path, 'rb') as f:
+            f.seek(lo); body = f.read(hi - lo + 1)
+        with open(log, 'a') as f:
+            f.write('%d\n' % len(body))
+        self.send_response(206)
+        self.send_header('Content-Range', 'bytes %d-%d/%d' % (lo, hi, size))
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+with open(portfile + '.tmp', 'w') as f:
+    f.write(str(srv.server_address[1]))
+os.rename(portfile + '.tmp', portfile)
+srv.serve_forever()
+EOF
+    httpServer=$!
+    for i in $(seq 100); do [ -s "$TMP/http.port" ] && break; sleep 0.1; done
+    U="http://127.0.0.1:$(cat "$TMP/http.port" 2>/dev/null)"
+    if ! [ -s "$TMP/http.port" ]; then
+        echo "  FAIL the range server did not start"; fails=$((fails + 1))
+    elif "$BIN/hal" stats "$U/${P##*/}" 2>&1 | grep -q "without HTTP support"; then
+        echo "  skip (hal built without HTTP support)"
+    else
+        cmds=("stats ALN" "stats ALN --sequenceStats $leaf" "maf ALN stdout --refGenome $leaf --threads 2"
+              "liftover ALN $leaf $TMP/p.bed ${genomes[1]} stdout" "fasta ALN $leaf" "coverage ALN $leaf" "validate ALN")
+        for src in "$P" "$D"; do
+            url="$U/${src#$TMP/}"
+            kind=$([ -d "$src" ] && echo directory || echo pack)
+            : >"$TMP/http.log"
+            nsame=0
+            for cmd in "${cmds[@]}"; do
+                a=$("$BIN/hal" ${cmd//ALN/$src} 2>/dev/null | sed "s|$src|ALN|g"); b=$("$BIN/hal" ${cmd//ALN/$url} 2>/dev/null | sed "s|$url|ALN|g")
+                if [ "$a" = "$b" ] && [ -n "$a" ]; then nsame=$((nsame + 1)); else echo "  FAIL hal ${cmd%% *} on the $kind: over HTTP and local differ"; fails=$((fails + 1)); fi
+            done
+            [ $nsame -eq ${#cmds[@]} ] && echo "  ok   $nsame commands on the $kind: the same output over HTTP as local" \
+                "($(wc -l <"$TMP/http.log") range requests, $(awk '{s += $1} END {print s + 0}' "$TMP/http.log") bytes)"
+        done
+        refuses "a URL with nothing behind it is refused" "$BIN/hal" stats "$U/nope.hal"
+    fi
+    kill $httpServer 2>/dev/null; wait $httpServer 2>/dev/null; httpServer=
+else
+    echo "  skip (needs halStats and python3)"
 fi
 
 echo "hal update:"
