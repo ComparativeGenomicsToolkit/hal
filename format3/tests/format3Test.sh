@@ -19,8 +19,9 @@
 #     there (any pair of genomes, negative scores kept), and halWiggleLiftover's values
 #     where that works (a lineage, scores of zero or more)
 #   - hal mutations recovers a simulated branch's known mutations exactly (its table,
-#     every junction, the parent's copy numbers, the substitutions), and agrees with hal
-#     columns and with the junctions recomputed from the runs on every branch of r7
+#     every junction, the parent's copy numbers, the substitutions, the rearrangements and
+#     duplications), and agrees with hal columns and with junctions, blocks and
+#     rearrangements recomputed from the runs on random simulated branches and r7
 #
 # usage: format3Test.sh BINDIR
 set -u
@@ -2802,18 +2803,22 @@ rm -rf "$U"
 echo "hal mutations (each branch, from its runs alone):"
 # A branch with known mutations (mutsim, written with hal3Writer.h): a parent's pieces
 # rearranged into a child -- an inversion, a transposition, a translocation, tandem and
-# dispersed duplications, a contig join, a fission, deleted and unaligned sequences, a
-# deletion, an insertion and a replacement between pieces, a reversed sequence -- with
-# random substitutions and indels in each piece.  The table, every junction, every parent
-# stretch with other than one copy and the substitution matrix must be what it put there.
+# dispersed duplications (one with a different loss in each copy), a contig join, a
+# fission, deleted and unaligned sequences, a deletion, an insertion and a replacement
+# between pieces, a reversed sequence -- with random substitutions and indels in each
+# piece.  The table, every junction, every parent stretch with other than one copy, the
+# substitution matrix, the rearrangements and the duplicated stretches must be what it
+# put there.
 cat >"$TMP/mutsim.cpp" <<'CPPEOF'
 /* A branch with known mutations, for hal mutations: a parent P (the root) and a child C
  * built from pieces of P -- an inversion, a transposition, a translocation, tandem and
- * dispersed duplications, a contig join, a fission, deleted and unaligned sequences,
- * deletions, insertions and a replacement between pieces, a reversed sequence -- with
- * random substitutions and indels inside each piece.  Writes the true alignment, and what
- * hal mutations must report: its table row (from childBases on), every junction, the
- * parent's stretches with other than one copy, and the substitution matrix. */
+ * dispersed duplications (one with a different deletion in each copy), a contig join, a
+ * fission, deleted and unaligned sequences, deletions, insertions and a replacement
+ * between pieces, a reversed sequence -- with random substitutions and indels inside each
+ * piece (no indels in duplicated stretches).  Writes the true alignment, and what hal
+ * mutations must report: its table row (from childBases on), every junction, the
+ * parent's stretches with other than one copy, the substitution matrix, the
+ * rearrangements' lines and the duplicated stretches. */
 #include "hal3/hal3Writer.h"
 #include <algorithm>
 #include <cstdio>
@@ -2850,6 +2855,7 @@ struct Row {    /* a junction, as hal mutations --events writes it */
     long fp, tp;
     bool frev, trev;
     long del;
+    string rearr;          /* the rearrangement it is a line of, if any */
 };
 struct Site {   /* an indel inside a piece: child [cs, ce), parent gap [g0, g1) */
     int cseq, pseq;
@@ -2862,6 +2868,23 @@ static vector<vector<int>> copies;
 static vector<vector<Elem>> C;
 static vector<vector<Row>> rows;
 static vector<Site> sites;
+struct Range {   /* a duplicated stretch of the parent: no indels in or near it */
+    int p;
+    long lo, hi;
+};
+static vector<Range> dupRanges;
+static bool nearDup(int p, long q) {
+    for (const Range &r : dupRanges)
+        if (r.p == p && q >= r.lo - 5 && q < r.hi + 5) return true;
+    return false;
+}
+static long roomBeforeDup(int p, long q) {   /* bases a deletion at q may take */
+    long room = 1L << 40;
+    for (const Range &r : dupRanges)
+        if (r.p == p && q < r.lo) room = min(room, r.lo - 5 - q - 1);
+    return room;
+}
+static long expectedBlocks = 0;
 
 /* A child sequence assembled piece by piece; each junction between pieces is given its
  * type by hand, the scenario's design. */
@@ -2884,18 +2907,18 @@ struct Child {
         novelRun += n;
     }
     /* [s, e) of parent sequence p, reversed or not; type: the junction before it */
-    void piece(int p, long s, long e, bool rev, const string &type, const string &startType = "childEnd") {
+    void piece(int p, long s, long e, bool rev, const string &type, const string &startType = "childEnd", const string &rearr = "") {
         long entry = rev ? e : s;
         long here = (long)C[c].size();
         if (!any) {
             long head = rev ? (long)P[p].size() - e : s;
-            rows[c].push_back(Row{0, here, startType, -1, p, 0, entry, false, rev, startType == "childEnd" ? head : 0});
+            rows[c].push_back(Row{0, here, startType, -1, p, 0, entry, false, rev, startType == "childEnd" ? head : 0, rearr});
         } else {
             long del = 0;
             if (type == "deletion" || type == "replacement") del = lastRev ? lastExit - entry : entry - lastExit;
             if (type == "contigJoin")
                 del = (lastRev ? lastExit : (long)P[lastSeq].size() - lastExit) + (rev ? (long)P[p].size() - entry : entry);
-            rows[c].push_back(Row{here - novelRun, here, type, lastSeq, p, lastExit, entry, lastRev, rev, del});
+            rows[c].push_back(Row{here - novelRun, here, type, lastSeq, p, lastExit, entry, lastRev, rev, del, rearr});
         }
         /* the content, forward on the parent, with indels and substitutions at sites at
          * least 5 bases from the piece's ends and 3 aligned bases apart */
@@ -2915,7 +2938,7 @@ struct Child {
                         last = q;
                         continue;
                     }
-                } else {
+                } else if (!nearDup(p, q)) {
                     long lens[3] = {uni(1, 10), uni(11, 100), uni(101, 400)};
                     double w = unit();
                     auto len = [&]() { return w < 0.7 ? lens[0] : w < 0.95 ? lens[1] : lens[2]; };
@@ -2923,7 +2946,7 @@ struct Child {
                     if (r < 0.7) ins = len();
                     else if (r < 0.9) del = len();
                     else { ins = uni(1, 20); del = uni(1, 20); }
-                    del = min(del, e - 5 - q - 1);
+                    del = min(min(del, e - 5 - q - 1), roomBeforeDup(p, q));
                     if (ins > 0 || del > 0) {
                         long x = (long)v.size();
                         for (long k = 0; k < ins; k++) v.push_back(Elem{-1, 0, false, randBase()});
@@ -2965,26 +2988,30 @@ struct Child {
         lastExit = rev ? s : e;
         lastRev = rev;
     }
-    void end(const string &type = "childEnd") {
+    void end(const string &type = "childEnd", const string &rearr = "") {
         long here = (long)C[c].size();
         if (!any) {
-            rows[c].push_back(Row{0, here, "unalignedSequence", -1, -1, 0, 0, false, false, 0});
+            rows[c].push_back(Row{0, here, "unalignedSequence", -1, -1, 0, 0, false, false, 0, ""});
             return;
         }
         long tail = lastRev ? lastExit : (long)P[lastSeq].size() - lastExit;
-        rows[c].push_back(Row{here - novelRun, here, type, lastSeq, -1, lastExit, 0, lastRev, false, type == "childEnd" ? tail : 0});
+        rows[c].push_back(Row{here - novelRun, here, type, lastSeq, -1, lastExit, 0, lastRev, false, type == "childEnd" ? tail : 0, rearr});
     }
 };
 
 int main(int argc, char **argv) {
-    if (argc != 4) {
-        fprintf(stderr, "usage: mutsim SEED DIR TRUTH_PREFIX\n");
+    if (argc != 4 && !(argc == 5 && string(argv[4]) == "random")) {
+        fprintf(stderr, "usage: mutsim SEED DIR TRUTH_PREFIX [random]\n");
         return 1;
     }
+    /* random: the parent's pieces shuffled by random inversions, moves, duplications
+     * (tandem, dispersed, of part of a piece) and losses, indels anywhere -- no truth, for
+     * comparing implementations */
+    const bool randomMode = argc == 5;
     rng.seed(strtoull(argv[1], nullptr, 10));
     const string dir = argv[2], out = argv[3];
     /* the parent: 13 sequences, soft-masked stretches, an N stretch in two */
-    for (int i = 0; i < 13; i++) {
+    for (int i = 0; i < 14; i++) {
         pname.push_back("P" + to_string(i));
         string s((size_t)uni(4000, 9000), 'A');
         for (char &b : s) b = "ACGT"[uni(0, 3)];
@@ -2998,36 +3025,97 @@ int main(int argc, char **argv) {
     }
     auto L = [&](int p) { return (long)P[p].size(); };
     auto cut = [&](int p, double f) { return (long)(L(p) * f); };
+    /* the duplicated stretches each child sequence holds, by type, in order */
+    vector<vector<string>> dupTypes;
+    if (randomMode) {
+        struct Seg {
+            int p;
+            long a, b;
+            bool rev;
+        };
+        vector<Seg> v;
+        for (int p = 0; p < 14; p++) {
+            vector<long> cuts = {0, L(p)};
+            for (int k = (int)uni(2, 6); k > 0; k--) cuts.push_back(uni(200, L(p) - 200));
+            sort(cuts.begin(), cuts.end());
+            for (size_t i = 0; i + 1 < cuts.size(); i++)
+                if (cuts[i + 1] - cuts[i] >= 60) v.push_back(Seg{p, cuts[i], cuts[i + 1], false});
+        }
+        for (int op = (int)uni(10, 16); op > 0; op--) {
+            const size_t i = (size_t)uni(0, (long)v.size() - 1), j = min(v.size(), i + (size_t)uni(1, 3));
+            const double r = unit();
+            if (r < 0.3) {          /* inversion of v[i, j) */
+                reverse(v.begin() + (long)i, v.begin() + (long)j);
+                for (size_t x = i; x < j; x++) v[x].rev = !v[x].rev;
+            } else if (r < 0.5) {   /* move v[i, j) */
+                vector<Seg> m(v.begin() + (long)i, v.begin() + (long)j);
+                v.erase(v.begin() + (long)i, v.begin() + (long)j);
+                const size_t at = (size_t)uni(0, (long)v.size());
+                v.insert(v.begin() + (long)at, m.begin(), m.end());
+            } else if (r < 0.65) {  /* tandem duplication */
+                v.insert(v.begin() + (long)i + 1, v[i]);
+            } else if (r < 0.8) {   /* dispersed duplication */
+                const Seg x = v[i];
+                v.insert(v.begin() + uni(0, (long)v.size()), x);
+            } else if (r < 0.9 && v[i].b - v[i].a >= 60) {   /* a copy of part of a piece, beside it */
+                Seg x = v[i];
+                const long a = uni(x.a, x.b - 30), b = uni(a + 20, x.b);
+                x.a = a;
+                x.b = b;
+                v.insert(v.begin() + (long)i + 1, x);
+            } else if (v.size() > 10) {   /* a loss */
+                v.erase(v.begin() + (long)i);
+            }
+        }
+        const size_t nseq = 4;
+        size_t at = 0;
+        for (size_t c = 0; c < nseq && at < v.size(); c++) {
+            const size_t end = c + 1 == nseq ? v.size() : min(v.size(), at + (size_t)uni(1, (long)(v.size() / 2)));
+            Child x("C" + to_string(c));
+            if (unit() < 0.5) x.novel(uni(1, 50));
+            for (; at < end; at++) {
+                if (unit() < 0.2) x.novel(uni(1, 30));
+                x.piece(v[at].p, v[at].a, v[at].b, v[at].rev, "?");
+            }
+            x.end("?");
+        }
+        dupTypes.assign(C.size(), {});
+    } else {
+    dupRanges = {{4, cut(4, .4), cut(4, .6)}, {5, cut(5, .2), cut(5, .4)}, {13, cut(13, .4), cut(13, .6)}};
     {   /* an inversion: A -B C */
         Child x("C0");
         x.piece(0, 0, cut(0, .3), false, "");
-        x.piece(0, cut(0, .3), cut(0, .6), true, "strandChange");
-        x.piece(0, cut(0, .6), L(0), false, "strandChange");
+        x.piece(0, cut(0, .3), cut(0, .6), true, "strandChange", "", "inversion");
+        x.piece(0, cut(0, .6), L(0), false, "strandChange", "", "inversion");
         x.end();
+        expectedBlocks += 3;
     }
     {   /* a transposition: A C B D */
         Child x("C1");
         x.piece(1, 0, cut(1, .25), false, "");
-        x.piece(1, cut(1, .5), cut(1, .75), false, "forwardJump");
-        x.piece(1, cut(1, .25), cut(1, .5), false, "backwardJump");
-        x.piece(1, cut(1, .75), L(1), false, "forwardJump");
+        x.piece(1, cut(1, .5), cut(1, .75), false, "forwardJump", "", "transposition");
+        x.piece(1, cut(1, .25), cut(1, .5), false, "backwardJump", "", "transposition");
+        x.piece(1, cut(1, .75), L(1), false, "forwardJump", "", "transposition");
         x.end();
+        expectedBlocks += 4;
     }
     {   /* a translocation: P2 = A B, P3 = C D into A D and C B */
         Child x("C2");
         x.piece(2, 0, cut(2, .4), false, "");
-        x.piece(3, cut(3, .5), L(3), false, "sequenceChange");
+        x.piece(3, cut(3, .5), L(3), false, "sequenceChange", "", "translocation");
         x.end();
         Child y("C3");
         y.piece(3, 0, cut(3, .5), false, "");
-        y.piece(2, cut(2, .4), L(2), false, "sequenceChange");
+        y.piece(2, cut(2, .4), L(2), false, "sequenceChange", "", "translocation");
         y.end();
+        expectedBlocks += 4;
     }
     {   /* a tandem duplication of [.4, .6) */
         Child x("C4");
         x.piece(4, 0, cut(4, .6), false, "");
         x.piece(4, cut(4, .4), L(4), false, "backwardJump");
         x.end();
+        expectedBlocks += 1;
     }
     {   /* A B C D E into A B C B E: B dispersed, D deleted */
         Child x("C5");
@@ -3035,20 +3123,23 @@ int main(int argc, char **argv) {
         x.piece(5, cut(5, .2), cut(5, .4), false, "backwardJump");
         x.piece(5, cut(5, .8), L(5), false, "forwardJump");
         x.end();
+        expectedBlocks += 1;
     }
     {   /* P6 and P7 joined, past 7 deleted bases at P6's end and 3 at P7's start */
         Child x("C6");
         x.piece(6, 0, L(6) - 7, false, "");
-        x.piece(7, 3, L(7), false, "contigJoin");
+        x.piece(7, 3, L(7), false, "contigJoin", "", "contigJoin");
         x.end();
+        expectedBlocks += 2;
     }
     {   /* P8 in two (a fission) */
         Child x("C7");
         x.piece(8, 0, cut(8, .45), false, "");
-        x.end("childEndInside");
+        x.end("childEndInside", "childBreak");
         Child y("C8");
-        y.piece(8, cut(8, .45), L(8), false, "", "childEndInside");
+        y.piece(8, cut(8, .45), L(8), false, "", "childEndInside", "childBreak");
         y.end();
+        expectedBlocks += 2;
     }
     {   /* P9 deleted; an unaligned sequence */
         Child x("C9");
@@ -3064,6 +3155,7 @@ int main(int argc, char **argv) {
         x.novel(25);
         x.piece(10, cut(10, .75), L(10), false, "replacement");
         x.end();
+        expectedBlocks += 1;
     }
     {   /* P11 reversed whole, between inserted bases */
         Child x("C11");
@@ -3071,11 +3163,29 @@ int main(int argc, char **argv) {
         x.piece(11, 0, L(11), true, "");
         x.novel(20);
         x.end();
+        expectedBlocks += 1;
     }
     {   /* P12 but 5 bases at its start and 9 at its end */
         Child x("C12");
         x.piece(12, 5, L(12) - 9, false, "");
         x.end();
+        expectedBlocks += 1;
+    }
+    {   /* a tandem duplication of [.4, .6) with [.45, .47) lost from the first copy and
+         * [.52, .55) from the second: forward jumps inside the duplication, so no
+         * rearrangement and one tandem stretch */
+        Child x("C13");
+        x.piece(13, 0, cut(13, .45), false, "");
+        x.piece(13, cut(13, .47), cut(13, .6), false, "forwardJump");
+        x.piece(13, cut(13, .4), cut(13, .52), false, "backwardJump");
+        x.piece(13, cut(13, .55), L(13), false, "forwardJump");
+        x.end();
+        expectedBlocks += 1;
+    }
+    dupTypes.assign(C.size(), {});
+    dupTypes[4] = {"tandem"};
+    dupTypes[5] = {"inPlace", "dispersed"};
+    dupTypes[13] = {"tandem"};
     }
 
     /* copies of each parent base; the sites become junctions (a gap with a copy
@@ -3097,7 +3207,7 @@ int main(int argc, char **argv) {
         for (long q = st.g0; q < st.g1; q++) covered |= copies[(size_t)st.pseq][(size_t)q] > 0;
         string type = st.g1 == st.g0 ? "insertion" : covered ? "forwardJump" : st.ce == st.cs ? "deletion" : "replacement";
         Row r{st.cs, st.ce, type, st.pseq, st.pseq, st.rev ? st.g1 : st.g0, st.rev ? st.g0 : st.g1, st.rev, st.rev,
-              covered ? 0 : st.g1 - st.g0};
+              covered ? 0 : st.g1 - st.g0, ""};
         rows[(size_t)st.cseq].push_back(r);
     }
 
@@ -3189,11 +3299,80 @@ int main(int argc, char **argv) {
             else tv += pairs[i][j];
         }
     fclose(su);
+    /* the rearrangements' lines: each labelled junction, numbered by first appearance */
+    struct Shape {
+        const char *name, *shape;
+        int ends, blocks, dcj;
+    };
+    const vector<Shape> shapes = {{"inversion", "cycle", 4, 3, 1}, {"transposition", "cycle", 6, 4, 2},
+                                  {"translocation", "cycle", 4, 4, 1}, {"contigJoin", "path", 2, 2, 1},
+                                  {"childBreak", "path", 2, 2, 1}};
+    FILE *ra = fopen((out + ".rearr").c_str(), "w");
+    vector<string> numbered;
+    long dcj = 0, inversions = 0, translocations = 0, transpositions = 0;
+    for (size_t c = 0; c < C.size(); c++)
+        for (const Row &r : rows[c]) {
+            if (r.rearr.empty()) continue;
+            const Shape &sh = *find_if(shapes.begin(), shapes.end(), [&](const Shape &x) { return r.rearr == x.name; });
+            size_t num = (size_t)(find(numbered.begin(), numbered.end(), r.rearr) - numbered.begin());
+            if (num == numbered.size()) {
+                numbered.push_back(r.rearr);
+                if (r.rearr != "contigJoin" && r.rearr != "childBreak") dcj += sh.dcj;
+                inversions += r.rearr == "inversion";
+                translocations += r.rearr == "translocation";
+                transpositions += r.rearr == "transposition";
+            }
+            fprintf(ra, "%s\t%ld\t%ld\t%s\tC\t%zu\t%s\t%d\t%d\t%d\t0", cname[c].c_str(), r.start, r.end, sh.name, num, sh.shape,
+                    sh.ends, sh.blocks, sh.dcj);
+            if (r.fs < 0) fprintf(ra, "\t.\t.\t.");
+            else fprintf(ra, "\t%s\t%ld\t%c", pname[(size_t)r.fs].c_str(), r.fp, r.frev ? '-' : '+');
+            if (r.ts < 0) fprintf(ra, "\t.\t.\t.\n");
+            else fprintf(ra, "\t%s\t%ld\t%c\n", pname[(size_t)r.ts].c_str(), r.tp, r.trev ? '-' : '+');
+        }
+    fclose(ra);
+    /* the duplicated stretches: aligned bases of the duplicated ranges, consecutive in the
+     * child (inserted bases between allowed), each piece a colinear stretch */
+    FILE *du = fopen((out + ".dups").c_str(), "w");
+    long tandem = 0, inPlace = 0, dispersed = 0;
+    auto inDup = [&](const Elem &x) {
+        for (const Range &r : dupRanges)
+            if (x.pseq == r.p && x.ppos >= r.lo && x.ppos < r.hi) return true;
+        return false;
+    };
+    for (size_t c = 0; c < C.size(); c++) {
+        const vector<Elem> &v = C[c];
+        size_t next = 0;
+        for (size_t i = 0; i < v.size();) {
+            if (v[i].pseq < 0 || !inDup(v[i])) { i++; continue; }
+            size_t j = i, last = i;
+            long lo = v[i].ppos, hi = v[i].ppos + 1, pieces = 1;
+            int k = 0;
+            for (; j < v.size() && (v[j].pseq < 0 || inDup(v[j])); j++) {
+                if (v[j].pseq < 0) continue;
+                if (j > i && !(v[j].pseq == v[last].pseq && v[j].ppos == v[last].ppos + 1 && j == last + 1)) pieces++;
+                lo = min(lo, v[j].ppos);
+                hi = max(hi, v[j].ppos + 1);
+                k = max(k, copies[(size_t)v[j].pseq][(size_t)v[j].ppos]);
+                last = j;
+            }
+            const string type = next < dupTypes[c].size() ? dupTypes[c][next] : "?";
+            next++;
+            tandem += type == "tandem";
+            inPlace += type == "inPlace";
+            dispersed += type == "dispersed";
+            fprintf(du, "%s\t%zu\t%zu\t%s\tC\t%s\t%ld\t%ld\t+\t%d\t%ld\n", cname[c].c_str(), i, last + 1, type.c_str(),
+                    pname[(size_t)v[i].pseq].c_str(), lo, hi, k, pieces);
+            i = last + 1;
+        }
+    }
+    fclose(du);
     FILE *tb = fopen((out + ".table").c_str(), "w");
     fprintf(tb, "%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%lu\t%lu\t%lu\t%lu", childBases, parentBases, aligned, childBases - aligned,
             deleted, dup, gained, m, ts, tv, np);
     fprintf(tb, "\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld", n[0], ins[0], n[1], dl[1], n[2], ins[2], dl[2]);
-    fprintf(tb, "\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\n", n[3], n[4], n[5], n[6], n[7], n[9], n[10], deletedSeqs);
+    fprintf(tb, "\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld", n[3], n[4], n[5], n[6], n[7], n[9], n[10], deletedSeqs);
+    fprintf(tb, "\t%ld\t%ld\t%ld\t%ld\t0\t%ld\t0\t%ld\t%ld\t%ld\n", expectedBlocks, inversions, translocations, transpositions,
+            dcj, tandem, inPlace, dispersed);
     fclose(tb);
     return 0;
 }
@@ -3206,21 +3385,25 @@ for mseed in 1 2 3 4 5 6; do
     mn=$((mn + 1)); M="$TMP/ms$mseed"; rm -rf "$M"
     mthreads=(); [ $((mseed % 2)) -eq 0 ] && mthreads=(--threads 3 --chunk 997)   # pieces cut mid-sequence
     "$TMP/mutsim" $mseed "$M" "$M.t" && "$BIN/hal" mutations "$M" "${mthreads[@]}" --events "$M.ev" --parentEvents "$M.pe" \
-        --substitutions "$M.su" --spectra "$M.sp" >"$M.tab" 2>"$M.err" &&
+        --substitutions "$M.su" --spectra "$M.sp" --rearrangements "$M.re" --duplications "$M.du" >"$M.tab" 2>"$M.err" &&
         cut -f4- "$M.tab" | tail -n +2 | cmp -s - "$M.t.table" && tail -n +2 "$M.ev" | cmp -s - "$M.t.events" &&
-        tail -n +2 "$M.pe" | cmp -s - "$M.t.parent" && tail -n +2 "$M.su" | cmp -s - "$M.t.subs" && mok=$((mok + 1))
+        tail -n +2 "$M.pe" | cmp -s - "$M.t.parent" && tail -n +2 "$M.su" | cmp -s - "$M.t.subs" &&
+        tail -n +2 "$M.re" | cmp -s - "$M.t.rearr" && tail -n +2 "$M.du" | cmp -s - "$M.t.dups" && mok=$((mok + 1))
 done
-check "$mn simulated branches: the table, every junction, the parent's stretches and the substitutions, exactly" test $mok -eq $mn
+check "$mn simulated branches: the table, every junction, the parent's stretches, the substitutions, the rearrangements and the duplications, exactly" \
+    test $mok -eq $mn
 M="$TMP/ms1"
 check "... with $(grep -c . "$M.t.events") junctions in one of them, of $(cut -f4 "$M.t.events" | sort -u | wc -l) kinds" \
     test "$(cut -f4 "$M.t.events" | sort -u | wc -l)" -eq 11
+check "... an inversion, a translocation and a transposition; 2 tandem, 1 in place and 1 dispersed duplications" \
+    test "$(cut -f28-31,34-36 --output-delimiter=' ' "$M.t.table")" = "1 1 1 0 2 1 1"
 check "--spectra: the events' indel lengths, counted" \
     cmp <(awk -F'\t' '$4 ~ /^(insertion|deletion|replacement)$/ {print $5 "\t" $4 "\t" $12 "\t" $13}' "$M.ev" | sort | uniq -c |
           awk '{print $2 "\t" $3 "\t" $4 "\t" $5 "\t" $1}' | sort) <(tail -n +2 "$M.sp" | sort)
 
-# On r7 (halRandGen: duplications everywhere), every branch, by two other routes: the base
-# counts and pairs from hal columns (each base against its parent's), and the junctions
-# again from hal stats --runs by the definitions
+# By other routes: the base counts and pairs from hal columns (each base against its
+# parent's), the junctions from hal stats --runs by the definitions, and the blocks,
+# duplicated stretches and rearrangements from them again, base by base
 cat >"$TMP/mutcols.py" <<'PYEOF'
 import sys, collections
 cols, table, subs = sys.argv[1:4]
@@ -3341,17 +3524,206 @@ for c, L in csize.items():
 got = [l.rstrip("\n") for l in open(events) if not l.startswith("#") and l.split("\t")[4] == genome]
 print("ok" if out and got == out else "DIFFERENT %d %d" % (len(got), len(out)))
 PYEOF
+cat >"$TMP/mutgraph.py" <<'PYEOF'
+import sys, collections
+runsf, cstats, pstats, blocksf, dupsf, rearrf, genome = sys.argv[1:8]
+def sizes(path):
+    out = collections.OrderedDict()
+    for line in open(path):
+        f = line.strip().split(", ")
+        if len(f) > 1 and f[1].isdigit(): out[f[0]] = int(f[1])
+    return out
+csize, psize = sizes(cstats), sizes(pstats)
+pidx = {p: i for i, p in enumerate(psize)}
+runs = collections.defaultdict(list)
+k = {p: [0] * n for p, n in psize.items()}          # copies of each parent base
+for line in open(runsf):
+    c, s, e, ps, _, st = line.rstrip("\n").split("\t")
+    p, pp = ps.rsplit(":", 1)
+    s, e, pp = int(s), int(e), int(pp)
+    runs[c].append((s, e, p, pp, st == "-"))
+    kp = k[p]
+    for x in range(pp, pp + e - s): kp[x] += 1
+for c in runs: runs[c].sort()
+# stretches skipped by a forward jump inside a duplication
+skip = {p: [False] * n for p, n in psize.items()}
+for c, rs in runs.items():
+    for r1, r2 in zip(rs, rs[1:]):
+        if r1[2] != r2[2] or r1[4] != r2[4]: continue
+        p, rev = r1[2], r1[4]
+        lo, hi = (r2[3] + r2[1] - r2[0], r1[3]) if rev else (r1[3] + r1[1] - r1[0], r2[3])
+        if hi <= lo or not any(k[p][x] for x in range(lo, hi)): continue   # not a forward jump
+        if lo > 0 and hi < psize[p] and k[p][lo - 1] >= 2 and k[p][hi] >= 2:
+            for x in range(lo, hi): skip[p][x] = True
+cls = {p: [0 if k[p][x] == 0 else 1 if k[p][x] == 1 and not skip[p][x] else 2 for x in range(n)] for p, n in psize.items()}
+single = {}
+for p, v in cls.items():
+    pre = [0]
+    for x in v: pre.append(pre[-1] + (x == 1))
+    single[p] = pre
+hasSingle = lambda p, lo, hi: hi > lo and single[p][hi] > single[p][lo]
+# pieces in child order: (cseq, cs, ce, dup, p, ps, pe, rev, k)
+blocks, dupLines = [], []
+for c in csize:
+    pieces = []
+    for s, e, p, pp, rev in runs.get(c, []):
+        n = e - s
+        st = []   # parent stretches by class, merged, parent order
+        for x in range(pp, pp + n):
+            d = cls[p][x] == 2
+            if st and st[-1][2] == d: st[-1][1] = x + 1; st[-1][3] = max(st[-1][3], k[p][x])
+            else: st.append([x, x + 1, d, k[p][x]])
+        if rev: st.reverse()
+        for lo, hi, d, kk in st:
+            cs = s + (pp + n - hi) if rev else s + (lo - pp)
+            pieces.append((cs, cs + hi - lo, d, p, lo, hi, rev, kk))
+    block, dup, dupBefore = None, None, False
+    def chains(a, b):
+        if a["p"] != b[3] or a["rev"] != b[6]: return False
+        if not a["rev"]: return b[4] >= a["pe"] and not hasSingle(a["p"], a["pe"], b[4])
+        return b[5] <= a["ps"] and not hasSingle(a["p"], b[5], a["ps"])
+    def closeDup(left, right):
+        iv = dup["iv"]
+        srt = sorted((pidx[p], a, b) for p, a, b, r in iv)
+        if any(srt[i][0] == srt[i - 1][0] and srt[i][1] < srt[i - 1][2] for i in range(1, len(srt))): t = "tandem"
+        else:
+            ok = left is not None and right is not None
+            before = None
+            if ok: before = left["ps"] if left["rev"] else left["pe"]
+            for p, a, b, r in iv:
+                if not ok: break
+                ok = p == left["p"] and r == left["rev"] and (b <= before if r else a >= before)
+                before = a if r else b
+            if ok: ok = right[5] <= iv[-1][1] if left["rev"] else iv[-1][2] <= right[4]
+            t = "inPlace" if ok else "dispersed"
+        one = len(set(p for p, a, b, r in iv)) == 1
+        span = "%s\t%d\t%d" % (iv[0][0], min(a for p, a, b, r in iv), max(b for p, a, b, r in iv)) if one else ".\t.\t."
+        strand = ("-" if iv[0][3] else "+") if len(set(r for p, a, b, r in iv)) == 1 else "."
+        dupLines.append("%s\t%d\t%d\t%s\t%s\t%s\t%s\t%d\t%d" % (c, dup["cs"], dup["ce"], t, genome, span, strand, dup["k"], len(iv)))
+    for pc in pieces:
+        cs, ce, d, p, ps, pe, rev, kk = pc
+        if d:
+            if dup: dup["ce"] = ce; dup["k"] = max(dup["k"], kk); dup["iv"].append((p, ps, pe, rev))
+            else: dup = {"cs": cs, "ce": ce, "k": kk, "iv": [(p, ps, pe, rev)]}
+            continue
+        if block and chains(block, pc):
+            if dup: closeDup(block, pc); dup = None
+            block["ce"] = ce
+            if rev: block["ps"] = ps
+            else: block["pe"] = pe
+            continue
+        nb = {"c": c, "cs": cs, "ce": ce, "p": p, "ps": ps, "pe": pe, "rev": rev, "before": False, "after": False}
+        if dup:
+            closeDup(None, None); dup = None
+            if block: block["after"] = True
+            nb["before"] = True
+        if block: blocks.append(block)
+        block = nb
+    if dup:
+        closeDup(None, None)
+        if block: block["after"] = True
+    if block: blocks.append(block)
+# the adjacency graph
+n = len(blocks)
+left = lambda i: 2 * i + 1 if blocks[i]["rev"] else 2 * i
+right = lambda i: 2 * i if blocks[i]["rev"] else 2 * i + 1
+cp, pp_ = [-1] * (2 * n), [-1] * (2 * n)
+for i in range(n - 1):
+    if blocks[i]["c"] == blocks[i + 1]["c"]:
+        cp[right(i)], cp[left(i + 1)] = left(i + 1), right(i)
+order = sorted(range(n), key=lambda i: (pidx[blocks[i]["p"]], blocks[i]["ps"]))
+for a, b in zip(order, order[1:]):
+    if blocks[a]["p"] == blocks[b]["p"]: pp_[2 * a + 1], pp_[2 * b] = 2 * b, 2 * a + 1
+comp, comps = [-1] * (2 * n), []
+def info(vs, cycle, mixed):
+    bs = set(v // 2 for v in vs)
+    ps = set(blocks[b]["p"] for b in bs); cs = set(blocks[b]["c"] for b in bs); revs = set(blocks[b]["rev"] for b in bs)
+    x = len(vs)
+    t, ev = "complex", True
+    if cycle:
+        dcj = x // 2 - 1
+        if x == 4 and len(ps) == 1 and len(cs) == 1: t = "inversion"
+        elif x == 4 and len(ps) == 2 and len(cs) == 2: t = "translocation"
+        elif x == 6 and len(ps) == 1 and len(cs) == 1 and len(revs) == 1: t = "transposition"
+    else:
+        dcj = (x - 1) // 2 if mixed else x // 2
+    return {"type": t, "cycle": cycle, "ends": x, "blocks": len(bs), "dcj": dcj, "event": ev, "near": False, "num": -1}
+for v in range(2 * n):
+    if comp[v] >= 0 or (cp[v] >= 0 and pp_[v] >= 0): continue
+    vs, cur, viaChild = [], v, cp[v] >= 0
+    startParentEnd, arrivedChild = viaChild, False
+    while True:
+        comp[cur] = len(comps); vs.append(cur)
+        nx = cp[cur] if viaChild else pp_[cur]
+        if nx < 0: break
+        arrivedChild = viaChild; cur = nx; viaChild = not viaChild
+    if len(vs) == 1:
+        comps.append({"ends": 1}); continue
+    endParentEnd = arrivedChild
+    ci = info(vs, False, startParentEnd != endParentEnd)
+    if len(vs) == 2 and startParentEnd and endParentEnd: ci["type"], ci["event"] = "contigJoin", False
+    elif len(vs) == 2 and not startParentEnd and not endParentEnd: ci["type"], ci["event"] = "childBreak", False
+    comps.append(ci)
+for v in range(2 * n):
+    if comp[v] >= 0: continue
+    vs, cur, viaChild = [], v, True
+    while True:
+        comp[cur] = len(comps); vs.append(cur)
+        cur = cp[cur] if viaChild else pp_[cur]; viaChild = not viaChild
+        if cur == v: break
+    comps.append(info(vs, True, False))
+for i, b in enumerate(blocks):
+    if b["before"]: comps[comp[left(i)]]["near"] = True
+    if b["after"]: comps[comp[right(i)]]["near"] = True
+lines, num = [], [0]
+def side(b, exit):
+    if b is None: return ".\t.\t."
+    pos = b["ps"] if b["rev"] == exit else b["pe"]
+    return "%s\t%d\t%s" % (b["p"], pos, "-" if b["rev"] else "+")
+def line(end, c, s, e, frm, to):
+    ci = comps[comp[end]]
+    if ci["ends"] < 2: return
+    if ci["num"] < 0: ci["num"] = num[0]; num[0] += 1
+    lines.append("%s\t%d\t%d\t%s\t%s\t%d\t%s\t%d\t%d\t%d\t%d\t%s\t%s" % (c, s, e, ci["type"], genome, ci["num"],
+                 "cycle" if ci["cycle"] else "path", ci["ends"], ci["blocks"], ci["dcj"], 1 if ci["near"] else 0, side(frm, True), side(to, False)))
+for i, b in enumerate(blocks):
+    if i == 0 or blocks[i - 1]["c"] != b["c"]: line(left(i), b["c"], 0, b["cs"], None, b)
+    if i + 1 < n and blocks[i + 1]["c"] == b["c"]: line(right(i), b["c"], b["ce"], blocks[i + 1]["cs"], b, blocks[i + 1])
+    else: line(right(i), b["c"], b["ce"], csize[b["c"]], b, None)
+blockLines = ["%s\t%d\t%d\t%s\t%s\t%d\t%d\t%s" % (b["c"], b["cs"], b["ce"], genome, b["p"], b["ps"], b["pe"], "-" if b["rev"] else "+") for b in blocks]
+mine = lambda path, col: [l.rstrip("\n") for l in open(path) if not l.startswith("#") and l.split("\t")[col] == genome]
+bad = [w for w, got, want in (("blocks", mine(blocksf, 3), blockLines), ("duplications", mine(dupsf, 4), dupLines),
+                              ("rearrangements", mine(rearrf, 4), lines)) if got != want]
+print("ok" if not bad else "DIFFERENT " + " ".join(bad))
+PYEOF
+mruns() {   # mruns ALN GENOME: the branch's runs and both genomes' sequences, for the scripts
+    "$BIN/hal" stats "$1" --runs "$2" >"$TMP/mr.runs"
+    "$BIN/hal" stats "$1" --sequenceStats "$2" >"$TMP/mr.cs"
+    "$BIN/hal" stats "$1" --sequenceStats "$("$BIN/hal" stats "$1" --parent "$2")" >"$TMP/mr.ps"
+}
+# random branches (mutsim random): the parent's pieces shuffled by random inversions, moves,
+# duplications (tandem, dispersed, of part of a piece) and losses, indels anywhere
+mok=0; mn=0
+for mseed in 1 2 3 4 5 6 7 8; do
+    mn=$((mn + 1)); M="$TMP/mr$mseed"; rm -rf "$M"
+    "$TMP/mutsim" $mseed "$M" "$M.t" random && "$BIN/hal" mutations "$M" --threads 2 --chunk 1500 --events "$M.ev" \
+        --substitutions "$M.su" --blocks "$M.bl" --duplications "$M.du" --rearrangements "$M.re" >"$M.tab" 2>/dev/null || continue
+    mruns "$M" C
+    "$BIN/hal" columns "$M" "$M.cols" --leafInsertions >/dev/null 2>&1
+    [ "$(python3 "$TMP/mutgraph.py" "$TMP/mr.runs" "$TMP/mr.cs" "$TMP/mr.ps" "$M.bl" "$M.du" "$M.re" C) $(python3 "$TMP/mutruns.py" "$TMP/mr.runs" "$TMP/mr.cs" "$TMP/mr.ps" "$M.ev" C) $(python3 "$TMP/mutcols.py" "$M.cols" "$M.tab" "$M.su")" = "ok ok ok" ] &&
+        mok=$((mok + 1))
+done
+check "$mn random branches: blocks, duplications, rearrangements, junctions and base counts as the scripts find them" test $mok -eq $mn
 M="$TMP/r7.hdf5"
-"$BIN/hal" mutations "$M" --events "$TMP/mr7.ev" --parentEvents "$TMP/mr7.pe" --substitutions "$TMP/mr7.su" >"$TMP/mr7.tab" 2>/dev/null
+"$BIN/hal" mutations "$M" --events "$TMP/mr7.ev" --parentEvents "$TMP/mr7.pe" --substitutions "$TMP/mr7.su" \
+    --blocks "$TMP/mr7.bl" --duplications "$TMP/mr7.du" --rearrangements "$TMP/mr7.re" >"$TMP/mr7.tab" 2>/dev/null
 "$BIN/hal" columns "$M" "$TMP/mr7.cols" --leafInsertions >/dev/null 2>&1
-check "r7, every branch: aligned, deleted, duplicated bases, copies gained and pairs as hal columns has them" \
+check "r7 (halRandGen: duplications everywhere), every branch: aligned, deleted, duplicated bases, copies gained and pairs as hal columns has them" \
     test "$(python3 "$TMP/mutcols.py" "$TMP/mr7.cols" "$TMP/mr7.tab" "$TMP/mr7.su")" = ok
 mok=0; mn=0
 for mg in $(tail -n +2 "$TMP/mr7.tab" | cut -f1); do
     mn=$((mn + 1))
-    "$BIN/hal" stats "$M" --runs "$mg" >"$TMP/mr.runs"
-    "$BIN/hal" stats "$M" --sequenceStats "$mg" >"$TMP/mr.cs"
-    "$BIN/hal" stats "$M" --sequenceStats "$("$BIN/hal" stats "$M" --parent "$mg")" >"$TMP/mr.ps"
+    mruns "$M" "$mg"
     [ "$(python3 "$TMP/mutruns.py" "$TMP/mr.runs" "$TMP/mr.cs" "$TMP/mr.ps" "$TMP/mr7.ev" "$mg")" = ok ] && mok=$((mok + 1))
 done
 check "r7, $mn branches: every junction as the runs give it, line for line" test $mok -eq $mn
@@ -3361,8 +3733,11 @@ check "r7: the junctions' inserted bases and the parent's stretches add up to th
                          f == 3 && FNR > 1 && ($7 != i[$1] + 0 || $8 != d[$1] + 0 || $9 != u[$1] + 0 || $10 != c[$1] + 0) {bad++}
                          END {print bad + 0}' "$TMP/mr7.ev" "$TMP/mr7.pe" "$TMP/mr7.tab")" = 0
 check "--threads 3 with small pieces: the same table and files" \
-    bash -c "'$BIN/hal' mutations '$M' --threads 3 --chunk 3001 --events '$TMP/mr7t.ev.gz' --parentEvents '$TMP/mr7t.pe' --substitutions '$TMP/mr7t.su' |
-             cmp -s - '$TMP/mr7.tab' && gzip -dc '$TMP/mr7t.ev.gz' | cmp -s - '$TMP/mr7.ev' && cmp -s '$TMP/mr7t.pe' '$TMP/mr7.pe' && cmp -s '$TMP/mr7t.su' '$TMP/mr7.su'"
+    bash -c "'$BIN/hal' mutations '$M' --threads 3 --chunk 3001 --events '$TMP/mr7t.ev.gz' --parentEvents '$TMP/mr7t.pe' --substitutions '$TMP/mr7t.su' \
+                 --blocks '$TMP/mr7t.bl' --duplications '$TMP/mr7t.du' --rearrangements '$TMP/mr7t.re' |
+             cmp -s - '$TMP/mr7.tab' && gzip -dc '$TMP/mr7t.ev.gz' | cmp -s - '$TMP/mr7.ev' && cmp -s '$TMP/mr7t.pe' '$TMP/mr7.pe' &&
+             cmp -s '$TMP/mr7t.su' '$TMP/mr7.su' && cmp -s '$TMP/mr7t.bl' '$TMP/mr7.bl' && cmp -s '$TMP/mr7t.du' '$TMP/mr7.du' &&
+             cmp -s '$TMP/mr7t.re' '$TMP/mr7.re'"
 mgs=($(tail -n +2 "$TMP/mr7.tab" | cut -f1))
 check "--genomes: those branches' rows, in the alignment's order" \
     cmp <("$BIN/hal" mutations "$M" --genomes "${mgs[4]},${mgs[1]}") <(sed -n "1p;3p;6p" "$TMP/mr7.tab")

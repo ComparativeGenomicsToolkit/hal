@@ -200,18 +200,26 @@ void CursorCache::query(const Genome *g, int axis, uint32_t m, int64_t lo, int64
     if (rc != 0) throw runtime_error("query failed on " + g->name());
 }
 
-bool CursorCache::any(const Genome *g, int axis, uint32_t m, int64_t lo, int64_t hi) {
-    if (lo >= hi) return false;
+void CursorCache::scan(const Genome *g, int axis, uint32_t m, int64_t lo, int64_t hi, const function<bool(const lmap_hit &)> &visit) {
+    if (lo >= hi) return;
     lmap_cursor *c = cursor(g, axis, m);
     lmap_hit h;
     int rc = lmap_cursor_seek(c, lo, hi);
     while (rc == 0 && (rc = lmap_cursor_next(c, &h)) == 1) {
-        int64_t s = axis ? h.b : h.a;
-        if (s < hi && s + h.len > lo) return true;
         rc = 0;
+        const int64_t s = axis ? h.b : h.a;
+        if (s < hi && s + h.len > lo && !visit(h)) return;
     }
     if (rc != 0) throw runtime_error("query failed on " + g->name());
-    return false;
+}
+
+bool CursorCache::any(const Genome *g, int axis, uint32_t m, int64_t lo, int64_t hi) {
+    bool found = false;
+    scan(g, axis, m, lo, hi, [&](const lmap_hit &) {
+        found = true;
+        return false;
+    });
+    return found;
 }
 
 void branchByChild(const Genome *child, uint32_t seq, int64_t lo, int64_t hi, bool clip, CursorCache &cursors,

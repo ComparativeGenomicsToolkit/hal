@@ -31,6 +31,31 @@
  * with no copy), or a childEndInside (a fission, or an assembly break), and a C sequence
  * with no run is an unalignedSequence.  Every inserted base is in exactly one of these.
  *
+ * Rearrangements and duplications.  A parent base is single copy when it has one copy
+ * and is not skipped by a forward jump inside a duplication (the parent bases on both
+ * sides of the stretch the jump skips have two or more copies: that is a deletion in one
+ * copy, and the stretch is the duplication's); it is duplicated when it has two or more
+ * copies, or is so skipped.  Each run is cut where its parent bases change class, so the
+ * child's aligned bases are single-copy pieces and duplicated pieces, in child order.
+ *   Blocks: the single-copy pieces chained along the child -- past inserted bases and
+ *   duplicated pieces -- while each picks up on the same parent sequence and strand
+ *   further on, past no single-copy parent base.  Every single-copy parent base is in
+ *   one block; blocks are maximal, and none overlap on the parent.
+ *   Rearrangements: the adjacency graph of the blocks -- each block's two ends, joined
+ *   by its neighbours along the parent's sequences and along the child's -- falls into
+ *   cycles and paths, each one rearrangement, independent of the others.  Its DCJ cost
+ *   (double cut and join operations) is ends/2 - 1 for a cycle, and for a path ends/2,
+ *   less 1/2 when one of its two ends is a parent sequence's end and the other a child
+ *   sequence's.  Named when that is unambiguous: an inversion (a cycle of 4 ends on one
+ *   parent and one child sequence), a translocation (4 ends, two of each), a
+ *   transposition (6 ends, one of each, every block on the same strand); contigJoin (2
+ *   parent sequence ends joined) and childBreak (2 child sequence ends) are not events;
+ *   all else is complex.  A rearrangement with duplicated bases in one of its child gaps
+ *   is near a duplication: it may be one copy's differential loss, seen as a move.
+ *   Duplications: the duplicated pieces between two single-copy pieces, together: tandem
+ *   when they hold two copies of some parent base; inPlace when the single-copy pieces
+ *   around them chain and they lie between those, colinear; else dispersed.
+ *
  * Work is cut into pieces of each genome (C's for the junctions and pairs, P's for the
  * copy numbers), done on threads and taken in order: the output is the same for any
  * --threads.
@@ -43,6 +68,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <getopt.h>
 #include <iostream>
 #include <map>
@@ -85,6 +111,19 @@ static const char *MUTATIONS_USAGE =
     "  childEndsInside                   child sequence ends inside a parent sequence\n"
     "  unalignedSequences                child sequences with no aligned base\n"
     "  deletedSequences                  parent sequences with no copy at all\n"
+    "Rearrangements, of single-copy blocks (each single-copy parent base's one copy, chained\n"
+    "along the child past indels and duplicated bases; a forward jump inside a duplication is\n"
+    "a deletion in one copy, and what it skips is duplicated): each cycle or path of their\n"
+    "adjacency graph is one, independent of the others (see --rearrangements):\n"
+    "  singleCopyBlocks                  the blocks\n"
+    "  inversions, translocations, transpositions, complexRearrangements\n"
+    "  rearrangementDCJ                  their double cut and join operations, in all\n"
+    "  rearrangementsNearDuplications    those with duplicated bases in a child gap between\n"
+    "                                    their blocks (perhaps a copy's partial loss)\n"
+    "Duplications: duplicated bases between two single-copy pieces of the child:\n"
+    "  tandemDuplications                holding two copies of a parent base\n"
+    "  inPlaceCopies                     between single-copy pieces that chain, colinear\n"
+    "  dispersedCopies                   the others\n"
     "options:\n"
     "  --genomes a,b      only the branches above these genomes (default: every branch)\n"
     "  --events F         every junction and child sequence end (childEnd, childEndInside,\n"
@@ -98,6 +137,17 @@ static const char *MUTATIONS_USAGE =
     "                     coordinates: chrom start end type genome copies\n"
     "  --spectra F        indel lengths, exact: genome type inserted deleted count\n"
     "  --substitutions F  aligned pairs: genome parentBase childBase count (A C G T N)\n"
+    "  --blocks F         the single-copy blocks, as BED in child coordinates: chrom start end\n"
+    "                     genome parentSeq parentStart parentEnd strand\n"
+    "  --rearrangements F each rearrangement's child adjacencies and child sequence ends, as\n"
+    "                     BED in child coordinates: chrom start end type genome component\n"
+    "                     shape (cycle, path) ends blocks dcj nearDup, then the parent sides as for\n"
+    "                     --events (inversion, translocation, transposition, complex;\n"
+    "                     contigJoin and childBreak are not events)\n"
+    "  --duplications F   duplicated stretches of the child, as BED in child coordinates:\n"
+    "                     chrom start end type genome parentSeq parentStart parentEnd strand\n"
+    "                     copies pieces (type tandem, inPlace or dispersed; the parent span\n"
+    "                     and strand '.' when its pieces are on several)\n"
     "                     (an output name ending .gz is BGZF)\n"
     "  --threads N        on N threads (default 1); the output is the same for any N\n"
     "  -h, --help\n";
@@ -161,6 +211,128 @@ struct Stretch {
     uint32_t copies;
 };
 
+/* An interval of a parent sequence, on a strand. */
+struct Interval {
+    uint32_t seq;
+    int64_t start, end;
+    bool reversed;
+};
+
+/* Aligned bases of the child, in child order, of one class by their parent bases' copy
+ * number: single copy -- a colinear chain, [pStart, pEnd) of parent sequence pseq on one
+ * strand -- or duplicated (2 or more copies), with the parent intervals of its pieces. */
+struct Coarse {
+    uint32_t cseq;
+    int64_t cStart, cEnd;
+    bool dup;
+    uint32_t pseq;
+    int64_t pStart, pEnd;
+    bool reversed;
+    uint32_t maxCopies;
+    vector<Interval> pieces;
+    bool dupBefore = false, dupAfter = false;   /* a block: duplicated bases next to it in the child */
+};
+
+/* The copy number of each base of [lo, hi) of parent sequence seq on child's branch, as
+ * stretches in order (neighbours may have the same number): visit(a, b, k) until it
+ * returns false. */
+void sweepCopies(CursorCache &cursors, const Genome *child, uint32_t seq, int64_t lo, int64_t hi,
+                 const function<bool(int64_t, int64_t, size_t)> &visit) {
+    priority_queue<int64_t, vector<int64_t>, greater<int64_t>> ends;   /* of the runs covering pos */
+    int64_t pos = lo;
+    bool go = true;
+    auto advanceTo = [&](int64_t x) {
+        while (go && !ends.empty() && ends.top() <= x) {
+            const int64_t e = ends.top();
+            if (e > pos) {
+                go = visit(pos, e, ends.size());
+                pos = e;
+            }
+            ends.pop();
+        }
+        if (go && x > pos) {
+            go = visit(pos, x, ends.size());
+            pos = x;
+        }
+    };
+    cursors.scan(child, 1, seq, lo, hi, [&](const lmap_hit &h) {
+        const int64_t s = max(h.b, lo), e = min(h.b + h.len, hi);
+        if (s < e) {
+            advanceTo(s);
+            ends.push(e);
+        }
+        return go;
+    });
+    advanceTo(hi);
+}
+
+/* Parent stretches skipped by a forward jump inside a duplication -- the parent bases on
+ * both sides of the stretch have two or more copies: a deletion in one copy, so the
+ * duplication's.  Sorted, disjoint. */
+struct Skipped {
+    vector<Interval> v;
+    void add(const vector<Interval> &more) { v.insert(v.end(), more.begin(), more.end()); }
+    void finish() {
+        sort(v.begin(), v.end(), [](const Interval &a, const Interval &b) {
+            return a.seq != b.seq ? a.seq < b.seq : a.start < b.start;
+        });
+        size_t n = 0;
+        for (const Interval &x : v) {
+            if (n && v[n - 1].seq == x.seq && x.start <= v[n - 1].end) v[n - 1].end = max(v[n - 1].end, x.end);
+            else v[n++] = x;
+        }
+        v.resize(n);
+    }
+    /* [a, b) of sequence seq cut where it enters and leaves the stretches: f(x, y, in) */
+    void split(uint32_t seq, int64_t a, int64_t b, const function<bool(int64_t, int64_t, bool)> &f) const {
+        auto it = lower_bound(v.begin(), v.end(), Interval{seq, 0, a, false}, [](const Interval &x, const Interval &key) {
+            return x.seq != key.seq ? x.seq < key.seq : x.end <= key.end;
+        });
+        int64_t pos = a;
+        for (; it != v.end() && it->seq == seq && it->start < b && pos < b; ++it) {
+            const int64_t s = max(it->start, pos), e = min(it->end, b);
+            if (s >= e) continue;
+            if (s > pos && !f(pos, s, false)) return;
+            if (!f(s, e, true)) return;
+            pos = e;
+        }
+        if (pos < b) f(pos, b, false);
+    }
+};
+
+/* The parent bases of [lo, hi) of sequence seq by class, in order: single copy (one copy,
+ * not skipped inside a duplication: cls 1), duplicated (two or more copies, or skipped
+ * inside a duplication: cls 2), or neither (no copy: cls 0), each stretch with its most
+ * copies: visit(a, b, cls, k) until it returns false. */
+void sweepClasses(CursorCache &cursors, const Genome *child, const Skipped &skipped, uint32_t seq, int64_t lo, int64_t hi,
+                  const function<bool(int64_t, int64_t, int, size_t)> &visit) {
+    sweepCopies(cursors, child, seq, lo, hi, [&](int64_t a, int64_t b, size_t k) {
+        if (k != 1) return visit(a, b, k == 0 ? 0 : 2, k);
+        bool go = true;
+        skipped.split(seq, a, b, [&](int64_t x, int64_t y, bool in) { return go = visit(x, y, in ? 2 : 1, 1); });
+        return go;
+    });
+}
+
+/* Whether a base of [lo, hi) of parent sequence seq is single copy. */
+bool hasSingleCopy(CursorCache &cursors, const Genome *child, const Skipped &skipped, uint32_t seq, int64_t lo, int64_t hi) {
+    bool found = false;
+    if (lo < hi)
+        sweepClasses(cursors, child, skipped, seq, lo, hi, [&](int64_t, int64_t, int cls, size_t) {
+            found = cls == 1;
+            return !found;
+        });
+    return found;
+}
+
+/* Whether single-copy b, after a along the child, continues a's chain: the same child and
+ * parent sequence and strand, further on along the parent, past no single-copy base. */
+bool chains(CursorCache &cursors, const Genome *child, const Skipped &skipped, const Coarse &a, const Coarse &b) {
+    if (a.cseq != b.cseq || a.pseq != b.pseq || a.reversed != b.reversed) return false;
+    if (!a.reversed) return b.pStart >= a.pEnd && !hasSingleCopy(cursors, child, skipped, a.pseq, a.pEnd, b.pStart);
+    return b.pEnd <= a.pStart && !hasSingleCopy(cursors, child, skipped, a.pseq, b.pEnd, a.pStart);
+}
+
 /* A piece of work: genome coordinates [lo, hi) of a branch's child, or of its parent. */
 struct Item {
     size_t branch;
@@ -173,6 +345,8 @@ struct ItemOut {
     Tally tally;
     string events;              /* junction lines */
     vector<Stretch> stretches;  /* in parent order */
+    vector<Coarse> coarse;      /* in child order */
+    vector<Interval> skipped;   /* forward jumps' stretches inside duplications */
 };
 
 /* For each sequence of g overlapping genome coordinates [lo, hi): f(seq, its part of it). */
@@ -205,12 +379,30 @@ struct Side {
     bool reversed;
 };
 
-/* The junctions and aligned pairs of one piece of a child genome. */
+/* One piece of a child genome: its junctions and aligned pairs (window), or its aligned
+ * bases by class, as coarse pieces (classWindow, once the stretches skipped inside
+ * duplications are known). */
 class ChildWalk {
   public:
-    ChildWalk(const Genome *child, bool dna, DnaReader &dnaReader, CursorCache &cursors, bool lines, ItemOut &out)
+    ChildWalk(const Genome *child, bool dna, DnaReader &dnaReader, CursorCache &cursors, bool lines, ItemOut &out,
+              const Skipped *skipped = nullptr)
         : _child(child), _parent(child->parent()), _f(child->hgn()), _dna(dna), _dnaReader(dnaReader), _cursors(cursors),
-          _lines(lines), _out(out) {}
+          _lines(lines), _out(out), _skipped(skipped) {}
+
+    /* the coarse pieces of the runs starting in [lo, hi) of child sequence seq */
+    void classWindow(uint32_t seq, int64_t lo, int64_t hi) {
+        _seq = seq;
+        const lmap_member *m = lmap_member_at(_f, 0, seq);
+        if (!(m->axis_max > m->axis_min)) return;
+        CursorPtr c = openCursor(_child, 0, seq);
+        lmap_hit h;
+        int rc = lmap_cursor_seek(c.get(), lo, hi);
+        while (rc == 0 && (rc = lmap_cursor_next(c.get(), &h)) == 1) {
+            rc = 0;
+            if (h.a >= lo) classes(h);
+        }
+        if (rc < 0) throw runtime_error("cannot read " + _child->name() + "'s genome file");
+    }
 
     /* the junctions after each run starting in [lo, hi) of child sequence seq (and the
      * sequence's start, if its first run is one of them), and those runs' pairs */
@@ -253,8 +445,15 @@ class ChildWalk {
     CursorCache &_cursors;
     bool _lines;
     ItemOut &_out;
+    const Skipped *_skipped;
     uint32_t _seq = 0;
     string _pbuf, _cbuf;
+    struct Cls {   /* a stretch of a run's parent bases of one class */
+        int64_t lo, hi;
+        bool dup;
+        size_t k;
+    };
+    vector<Cls> _cls;
 
     /* where h leaves the parent (its last base's far side, in its direction) and where
      * it enters it */
@@ -291,6 +490,61 @@ class ChildWalk {
         }
     }
 
+    /* h cut where its parent bases change from one copy to more, into the item's coarse
+     * pieces: consecutive single-copy pieces that chain are one, and so are consecutive
+     * duplicated pieces */
+    void classes(const lmap_hit &h) {
+        vector<Cls> &cls = _cls;
+        cls.clear();
+        sweepClasses(_cursors, _child, *_skipped, h.b_member, h.b, h.b + h.len, [&](int64_t a, int64_t b, int c, size_t k) {
+            const bool dup = c == 2;
+            if (!cls.empty() && cls.back().dup == dup && cls.back().hi == a) {
+                cls.back().hi = b;
+                cls.back().k = max(cls.back().k, k);
+            } else {
+                cls.push_back(Cls{a, b, dup, k});
+            }
+            return true;
+        });
+        for (size_t i = 0; i < cls.size(); i++) {   /* in child order */
+            const Cls &c = h.strand ? cls[cls.size() - 1 - i] : cls[i];
+            const int64_t cs = h.strand ? h.a + (h.b + h.len - c.hi) : h.a + (c.lo - h.b);
+            Coarse p;
+            p.cseq = _seq;
+            p.cStart = cs;
+            p.cEnd = cs + (c.hi - c.lo);
+            p.dup = c.dup;
+            p.pseq = h.b_member;
+            p.pStart = c.lo;
+            p.pEnd = c.hi;
+            p.reversed = h.strand != 0;
+            p.maxCopies = (uint32_t)c.k;
+            piece(std::move(p));
+        }
+    }
+
+    void piece(Coarse p) {
+        vector<Coarse> &v = _out.coarse;
+        Coarse *last = v.empty() || v.back().cseq != p.cseq ? nullptr : &v.back();
+        if (p.dup) {
+            const Interval iv{p.pseq, p.pStart, p.pEnd, p.reversed};
+            if (last && last->dup) {
+                last->cEnd = p.cEnd;
+                last->maxCopies = max(last->maxCopies, p.maxCopies);
+                last->pieces.push_back(iv);
+            } else {
+                p.pieces.push_back(iv);
+                v.push_back(std::move(p));
+            }
+        } else if (last && !last->dup && chains(_cursors, _child, *_skipped, *last, p)) {
+            last->cEnd = p.cEnd;
+            if (p.reversed) last->pStart = p.pStart;
+            else last->pEnd = p.pEnd;
+        } else {
+            v.push_back(std::move(p));
+        }
+    }
+
     void between(const lmap_hit &r1, const lmap_hit &r2) {
         const int64_t start = r1.a + r1.len, end = r2.a;
         const Side from = exitOf(r1), to = entryOf(r2);
@@ -306,6 +560,8 @@ class ChildWalk {
                 const int64_t lo = from.reversed ? to.pos : from.pos, hi = lo + d;
                 if (d > 0 && _cursors.any(_child, 1, from.seq, lo, hi)) {
                     type = FORWARD_JUMP;
+                    if (lo > 0 && copiesAt(from.seq, lo - 1) >= 2 && copiesAt(from.seq, hi) >= 2)
+                        _out.skipped.push_back(Interval{from.seq, lo, hi, false});
                 } else {
                     type = d == 0 ? INSERTION : end == start ? DELETION : REPLACEMENT;
                     deleted = d;
@@ -324,6 +580,16 @@ class ChildWalk {
             }
         }
         junction(type, start, end, &from, &to, deleted);
+    }
+
+    size_t copiesAt(uint32_t seq, int64_t pos) {
+        size_t k = 0;
+        if (pos < _parent->sequenceLength(seq))
+            sweepCopies(_cursors, _child, seq, pos, pos + 1, [&](int64_t, int64_t, size_t n) {
+                k = n;
+                return false;
+            });
+        return k;
     }
 
     void sequenceStart(const lmap_hit &h) {
@@ -444,18 +710,274 @@ struct Output {
 };
 
 string fmtCount(uint64_t v) { return to_string(v); }
+
+/* One branch's single-copy blocks and duplicated stretches, from its coarse pieces in
+ * child order (each item's after the one before): the chains across duplicated pieces
+ * and across items.  onDup(stretch, type) as each duplicated stretch is closed, in child
+ * order; blocks, in child order, when finished. */
+class Chainer {
+  public:
+    Chainer(const Genome *child, CursorCache &cursors, const Skipped &skipped,
+            const function<void(const Coarse &, const char *)> &onDup)
+        : _child(child), _cursors(cursors), _skipped(skipped), _onDup(onDup) {}
+
+    void feed(Coarse &&c) {
+        if ((_haveBlock && c.cseq != _block.cseq) || (_haveDup && c.cseq != _dup.cseq)) closeSequence();
+        if (c.dup) {
+            if (_haveDup) {
+                _dup.cEnd = c.cEnd;
+                _dup.maxCopies = max(_dup.maxCopies, c.maxCopies);
+                _dup.pieces.insert(_dup.pieces.end(), c.pieces.begin(), c.pieces.end());
+            } else {
+                _dup = std::move(c);
+                _haveDup = true;
+            }
+            return;
+        }
+        if (_haveBlock && chains(_cursors, _child, _skipped, _block, c)) {
+            if (_haveDup) closeDup(&_block, &c);
+            _block.cEnd = c.cEnd;
+            if (c.reversed) _block.pStart = c.pStart;
+            else _block.pEnd = c.pEnd;
+            return;
+        }
+        if (_haveDup) {   /* between two blocks (or before the sequence's first) */
+            closeDup(nullptr, nullptr);
+            if (_haveBlock) _block.dupAfter = true;
+            c.dupBefore = true;
+        }
+        if (_haveBlock) blocks.push_back(std::move(_block));
+        _block = std::move(c);
+        _haveBlock = true;
+    }
+    void finish() { closeSequence(); }
+
+    vector<Coarse> blocks;
+
+  private:
+    const Genome *_child;
+    CursorCache &_cursors;
+    const Skipped &_skipped;
+    function<void(const Coarse &, const char *)> _onDup;
+    bool _haveBlock = false, _haveDup = false;
+    Coarse _block, _dup;
+
+    void closeSequence() {
+        if (_haveDup) {
+            closeDup(nullptr, nullptr);
+            if (_haveBlock) _block.dupAfter = true;
+        }
+        if (_haveBlock) blocks.push_back(std::move(_block));
+        _haveBlock = false;
+    }
+    /* the pending duplicated stretch, between single-copy pieces left and right that chain
+     * (or not: null) */
+    void closeDup(const Coarse *left, const Coarse *right) {
+        _haveDup = false;
+        const vector<Interval> &v = _dup.pieces;
+        vector<Interval> sorted(v);
+        sort(sorted.begin(), sorted.end(), [](const Interval &a, const Interval &b) {
+            return a.seq != b.seq ? a.seq < b.seq : a.start < b.start;
+        });
+        for (size_t i = 1; i < sorted.size(); i++)
+            if (sorted[i].seq == sorted[i - 1].seq && sorted[i].start < sorted[i - 1].end) {
+                _onDup(_dup, "tandem");
+                return;
+            }
+        bool inPlace = left && right;
+        for (size_t i = 0; inPlace && i < v.size(); i++) {
+            const Interval &p = v[i];
+            const int64_t before = i ? (left->reversed ? v[i - 1].start : v[i - 1].end) : (left->reversed ? left->pStart : left->pEnd);
+            inPlace = p.seq == left->pseq && p.reversed == left->reversed && (left->reversed ? p.end <= before : p.start >= before);
+        }
+        if (inPlace) inPlace = left->reversed ? right->pEnd <= v.back().start : v.back().end <= right->pStart;
+        _onDup(_dup, inPlace ? "inPlace" : "dispersed");
+    }
+};
+
+/* What the rearrangements of a branch come to. */
+struct RearrangementCounts {
+    uint64_t inversions = 0, translocations = 0, transpositions = 0, complex = 0, dcj = 0, nearDup = 0;
+};
+
+/* The adjacency graph of a branch's blocks (in child order): its components, counted, and
+ * each one's child adjacencies and child sequence ends as lines (with a component number,
+ * in child order of first appearance) when lines is given.  Block b's ends are 2b (its
+ * start on the parent) and 2b + 1. */
+RearrangementCounts rearrangements(const vector<Coarse> &blocks, const Genome *child, string *lines) {
+    const Genome *parent = child->parent();
+    const size_t n = blocks.size();
+    vector<int64_t> cp(2 * n, -1), pp(2 * n, -1);   /* each end's neighbour along the child, the parent */
+    auto left = [&](size_t i) { return (int64_t)(blocks[i].reversed ? 2 * i + 1 : 2 * i); };
+    auto right = [&](size_t i) { return (int64_t)(blocks[i].reversed ? 2 * i : 2 * i + 1); };
+    for (size_t i = 0; i + 1 < n; i++)
+        if (blocks[i].cseq == blocks[i + 1].cseq) {
+            cp[(size_t)right(i)] = left(i + 1);
+            cp[(size_t)left(i + 1)] = right(i);
+        }
+    vector<size_t> order(n);
+    for (size_t i = 0; i < n; i++) order[i] = i;
+    sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return blocks[a].pseq != blocks[b].pseq ? blocks[a].pseq < blocks[b].pseq : blocks[a].pStart < blocks[b].pStart;
+    });
+    for (size_t k = 0; k + 1 < n; k++) {
+        const size_t a = order[k], b = order[k + 1];
+        if (blocks[a].pseq != blocks[b].pseq) continue;
+        if (blocks[a].pEnd > blocks[b].pStart)
+            throw runtime_error("internal error: two single-copy blocks of " + child->name() + " overlap on its parent");
+        pp[2 * a + 1] = (int64_t)(2 * b);
+        pp[2 * b] = (int64_t)(2 * a + 1);
+    }
+
+    struct Component {
+        const char *type = "complex";
+        bool cycle = false, event = true, nearDup = false;
+        size_t ends = 0, blocks = 0;
+        uint64_t dcj = 0;
+        int64_t number = -1;   /* in the lines */
+    };
+    vector<Component> comps;
+    vector<int64_t> compOf(2 * n, -1);
+    vector<size_t> ends;
+    auto describe = [&](bool cycle, int telomeres /* 0, or the path's ends: 1 child + parent, 2 same */) {
+        Component c;
+        c.cycle = cycle;
+        c.ends = ends.size();
+        set<size_t> bs;
+        set<uint32_t> ps, cs;
+        bool allRev = true, allFwd = true;
+        for (size_t v : ends) {
+            const Coarse &b = blocks[v / 2];
+            bs.insert(v / 2);
+            ps.insert(b.pseq);
+            cs.insert(b.cseq);
+            (b.reversed ? allFwd : allRev) = false;
+        }
+        c.blocks = bs.size();
+        const size_t x = c.ends;
+        if (cycle) {
+            if (x == 2) throw runtime_error("internal error: two blocks of " + child->name() + " that should be one");
+            c.dcj = x / 2 - 1;
+            if (x == 4 && ps.size() == 1 && cs.size() == 1) c.type = "inversion";
+            else if (x == 4 && ps.size() == 2 && cs.size() == 2) c.type = "translocation";
+            else if (x == 6 && ps.size() == 1 && cs.size() == 1 && (allRev || allFwd)) c.type = "transposition";
+        } else {
+            c.dcj = telomeres == 1 ? (x - 1) / 2 : x / 2;
+        }
+        return c;
+    };
+    /* paths, from an end that is a sequence end (x 1: one that is both, alone) */
+    for (size_t v = 0; v < 2 * n; v++) {
+        if (compOf[v] >= 0 || (cp[v] >= 0 && pp[v] >= 0)) continue;
+        ends.clear();
+        size_t cur = v;
+        bool viaChild = cp[v] >= 0;
+        const bool startParentEnd = viaChild;   /* no parent neighbour: a parent sequence end */
+        bool arrivedViaChild = false;
+        for (;;) {
+            compOf[cur] = (int64_t)comps.size();
+            ends.push_back(cur);
+            const int64_t next = viaChild ? cp[cur] : pp[cur];
+            if (next < 0) break;
+            arrivedViaChild = viaChild;
+            cur = (size_t)next;
+            viaChild = !viaChild;
+        }
+        if (ends.size() == 1) {   /* a sequence end of both: conserved */
+            Component c;
+            c.event = false;
+            c.type = "";
+            c.ends = 1;
+            comps.push_back(c);
+            continue;
+        }
+        const bool endParentEnd = arrivedViaChild;   /* arrived along the child: no parent neighbour */
+        Component c = describe(false, startParentEnd == endParentEnd ? 2 : 1);
+        if (ends.size() == 2 && startParentEnd && endParentEnd) {
+            c.type = "contigJoin";
+            c.event = false;
+        } else if (ends.size() == 2 && !startParentEnd && !endParentEnd) {
+            c.type = "childBreak";
+            c.event = false;
+        }
+        comps.push_back(c);
+    }
+    for (size_t v = 0; v < 2 * n; v++) {   /* the rest: cycles */
+        if (compOf[v] >= 0) continue;
+        ends.clear();
+        size_t cur = v;
+        bool viaChild = true;
+        do {
+            compOf[cur] = (int64_t)comps.size();
+            ends.push_back(cur);
+            cur = (size_t)(viaChild ? cp[cur] : pp[cur]);
+            viaChild = !viaChild;
+        } while (cur != v);
+        comps.push_back(describe(true, 0));
+    }
+
+    /* duplicated bases in a component's child gaps (or past its child sequence ends) */
+    for (size_t i = 0; i < n; i++) {
+        const Coarse &b = blocks[i];
+        if (b.dupBefore) comps[(size_t)compOf[(size_t)left(i)]].nearDup = true;
+        if (b.dupAfter) comps[(size_t)compOf[(size_t)right(i)]].nearDup = true;
+    }
+    RearrangementCounts counts;
+    for (const Component &c : comps) {
+        if (c.ends < 2) continue;
+        if (c.event) counts.dcj += c.dcj;
+        if (c.event && c.nearDup) counts.nearDup++;
+        if (!strcmp(c.type, "inversion")) counts.inversions++;
+        else if (!strcmp(c.type, "translocation")) counts.translocations++;
+        else if (!strcmp(c.type, "transposition")) counts.transpositions++;
+        else if (!strcmp(c.type, "complex")) counts.complex++;
+    }
+    if (!lines) return counts;
+    int64_t numbered = 0;
+    char buf[160];
+    auto side = [&](const Coarse *b, bool exit) {
+        if (!b) return string("\t.\t.\t.");
+        const int64_t pos = (b->reversed == exit) ? b->pStart : b->pEnd;
+        snprintf(buf, sizeof buf, "\t%lld\t%c", (long long)pos, b->reversed ? '-' : '+');
+        return "\t" + string(parent->sequenceName(b->pseq)) + buf;
+    };
+    auto line = [&](int64_t end, uint32_t cseq, int64_t start, int64_t stop, const Coarse *from, const Coarse *to) {
+        Component &c = comps[(size_t)compOf[(size_t)end]];
+        if (c.ends < 2) return;
+        if (c.number < 0) c.number = numbered++;
+        snprintf(buf, sizeof buf, "\t%lld\t%lld\t%s\t", (long long)start, (long long)stop, c.type);
+        string s = child->sequenceName(cseq) + string(buf) + child->name();
+        snprintf(buf, sizeof buf, "\t%lld\t%s\t%zu\t%zu\t%llu\t%d", (long long)c.number, c.cycle ? "cycle" : "path", c.ends,
+                 c.blocks, (unsigned long long)c.dcj, c.nearDup ? 1 : 0);
+        s += buf;
+        s += side(from, true);
+        s += side(to, false);
+        *lines += s + "\n";
+    };
+    for (size_t i = 0; i < n; i++) {
+        const Coarse &b = blocks[i];
+        if (i == 0 || blocks[i - 1].cseq != b.cseq) line(left(i), b.cseq, 0, b.cStart, nullptr, &b);
+        if (i + 1 < n && blocks[i + 1].cseq == b.cseq) line(right(i), b.cseq, b.cEnd, blocks[i + 1].cStart, &b, &blocks[i + 1]);
+        else line(right(i), b.cseq, b.cEnd, child->sequenceLength(b.cseq), &b, nullptr);
+    }
+    return counts;
+}
 }
 
 int main_mutations(int argc, char **argv) {
     return runCommand("mutations", [&]() {
-        string genomesOpt, eventsPath, parentEventsPath, spectraPath, substitutionsPath;
+        string genomesOpt, eventsPath, parentEventsPath, spectraPath, substitutionsPath, blocksPath, rearrangementsPath,
+            duplicationsPath;
         int64_t threads = 1, chunk = 10 << 20;
-        enum { GENOMES = 1000, EVENTS, PARENT_EVENTS, SPECTRA, SUBSTITUTIONS, THREADS, CHUNK };
+        enum { GENOMES = 1000, EVENTS, PARENT_EVENTS, SPECTRA, SUBSTITUTIONS, BLOCKS, REARRANGEMENTS, DUPLICATIONS, THREADS, CHUNK };
         static const option longOpts[] = {{"genomes", required_argument, nullptr, GENOMES},
                                           {"events", required_argument, nullptr, EVENTS},
                                           {"parentEvents", required_argument, nullptr, PARENT_EVENTS},
                                           {"spectra", required_argument, nullptr, SPECTRA},
                                           {"substitutions", required_argument, nullptr, SUBSTITUTIONS},
+                                          {"blocks", required_argument, nullptr, BLOCKS},
+                                          {"rearrangements", required_argument, nullptr, REARRANGEMENTS},
+                                          {"duplications", required_argument, nullptr, DUPLICATIONS},
                                           {"threads", required_argument, nullptr, THREADS},
                                           {"chunk", required_argument, nullptr, CHUNK},
                                           {"help", no_argument, nullptr, 'h'},
@@ -468,6 +990,9 @@ int main_mutations(int argc, char **argv) {
             case PARENT_EVENTS: parentEventsPath = optarg; break;
             case SPECTRA: spectraPath = optarg; break;
             case SUBSTITUTIONS: substitutionsPath = optarg; break;
+            case BLOCKS: blocksPath = optarg; break;
+            case REARRANGEMENTS: rearrangementsPath = optarg; break;
+            case DUPLICATIONS: duplicationsPath = optarg; break;
             case THREADS: threads = parseInt("threads", optarg); break;
             case CHUNK: chunk = parseInt("chunk", optarg); break;
             case 'h': cout << MUTATIONS_USAGE; return 0;
@@ -517,17 +1042,25 @@ int main_mutations(int argc, char **argv) {
             items.back().last = true;
         }
 
-        Output events(eventsPath), parentEvents(parentEventsPath), spectra(spectraPath), substitutions(substitutionsPath);
+        Output events(eventsPath), parentEvents(parentEventsPath), spectra(spectraPath), substitutions(substitutionsPath),
+            blocksOut(blocksPath), rearrangementsOut(rearrangementsPath), duplications(duplicationsPath);
         if (events)
             events.put("#chrom\tstart\tend\ttype\tgenome\tfromSeq\tfromPos\tfromStrand\ttoSeq\ttoPos\ttoStrand\tinserted\tdeleted\n");
         if (parentEvents) parentEvents.put("#chrom\tstart\tend\ttype\tgenome\tcopies\n");
         if (spectra) spectra.put("genome\ttype\tinserted\tdeleted\tcount\n");
         if (substitutions) substitutions.put("genome\tparentBase\tchildBase\tcount\n");
+        if (blocksOut) blocksOut.put("#chrom\tstart\tend\tgenome\tparentSeq\tparentStart\tparentEnd\tstrand\n");
+        if (rearrangementsOut)
+            rearrangementsOut.put("#chrom\tstart\tend\ttype\tgenome\tcomponent\tshape\tends\tblocks\tdcj\tnearDup\tfromSeq\tfromPos\t"
+                                  "fromStrand\ttoSeq\ttoPos\ttoStrand\n");
+        if (duplications)
+            duplications.put("#chrom\tstart\tend\ttype\tgenome\tparentSeq\tparentStart\tparentEnd\tstrand\tcopies\tpieces\n");
         cout << "genome\tparent\tbranchLength\tchildBases\tparentBases\talignedBases\tinsertedBases\tdeletedBases\t"
                 "duplicatedBases\tgainedCopies\tmatches\ttransitions\ttransversions\tnPairs\tinsertions\tinsertionBases\t"
                 "deletions\tdeletionBases\treplacements\treplacementInserted\treplacementDeleted\tforwardJumps\t"
                 "backwardJumps\tstrandChanges\tsequenceChanges\tcontigJoins\tchildEndsInside\tunalignedSequences\t"
-                "deletedSequences\n";
+                "deletedSequences\tsingleCopyBlocks\tinversions\ttranslocations\ttranspositions\tcomplexRearrangements\t"
+                "rearrangementDCJ\trearrangementsNearDuplications\ttandemDuplications\tinPlaceCopies\tdispersedCopies\n";
 
         vector<unique_ptr<DnaReader>> dnaReaders;
         vector<unique_ptr<CursorCache>> cursors;
@@ -536,7 +1069,10 @@ int main_mutations(int argc, char **argv) {
             cursors.emplace_back(new CursorCache());
         }
 
-        /* the consumer's state for the branch in hand */
+        /* Pass 1: junctions, pairs and copy numbers; the table's first columns, and the
+         * stretches each branch's forward jumps skip inside duplications */
+        vector<string> rowText(branches.size());
+        vector<Skipped> skipped(branches.size());
         Tally sum;
         uint64_t deletedSequences = 0;
         Stretch pending{0, 0, 0, 0};
@@ -583,6 +1119,7 @@ int main_mutations(int argc, char **argv) {
                 child = branches[it.branch];
                 parent = child->parent();
                 sum.add(out.tally);
+                skipped[it.branch].add(out.skipped);
                 if (events) events.put(out.events);
                 for (const Stretch &s : out.stretches) {
                     if (havePending && pending.seq == s.seq && pending.end == s.start && pending.copies == s.copies) {
@@ -595,6 +1132,7 @@ int main_mutations(int argc, char **argv) {
                 }
                 if (!it.last) return;
                 flush();
+                skipped[it.branch].finish();
 
                 const int64_t childBases = lengthOf(child), parentBases = lengthOf(parent);
                 uint64_t insertedSum = 0;
@@ -627,9 +1165,8 @@ int main_mutations(int argc, char **argv) {
                     fmtCount(n[BACKWARD_JUMP]), fmtCount(n[STRAND_CHANGE]), fmtCount(n[SEQUENCE_CHANGE]),
                     fmtCount(n[CONTIG_JOIN]), fmtCount(n[CHILD_END_INSIDE]), fmtCount(n[UNALIGNED_SEQUENCE]),
                     fmtCount(deletedSequences)};
-                string line;
+                string &line = rowText[it.branch];
                 for (size_t j = 0; j < row.size(); j++) line += (j ? "\t" : "") + row[j];
-                cout << line << "\n";
                 if (spectra)
                     for (auto &e : sum.spectrum)
                         spectra.put(child->name() + "\t" + JUNCTION_NAMES[e.first[0]] + "\t" + to_string(e.first[1]) + "\t" +
@@ -642,10 +1179,87 @@ int main_mutations(int argc, char **argv) {
                 sum = Tally();
                 deletedSequences = 0;
             });
+
+        /* Pass 2: the child's aligned bases by class, chained into blocks and duplicated
+         * stretches; the rearrangements; the table's rows */
+        vector<Item> classItems;
+        for (const Item &it : items)
+            if (!it.parentSide) classItems.push_back(it);
+        for (size_t b = 0, k = 0; b < branches.size(); b++) {   /* every branch's last piece */
+            while (k < classItems.size() && classItems[k].branch == b) k++;
+            if (k == 0 || classItems[k - 1].branch != b) classItems.insert(classItems.begin() + (ptrdiff_t)k++, Item{b, false, 0, 0, false});
+            classItems[k - 1].last = true;
+        }
+        CursorCache chainCursors;
+        unique_ptr<Chainer> chainer;
+        uint64_t tandem = 0, inPlace = 0, dispersed = 0;
+        auto onDup = [&](const Coarse &d, const char *type) {
+            (!strcmp(type, "tandem") ? tandem : !strcmp(type, "inPlace") ? inPlace : dispersed)++;
+            if (!duplications) return;
+            bool oneSeq = true, oneStrand = true;
+            int64_t lo = d.pieces[0].start, hi = d.pieces[0].end;
+            for (const Interval &p : d.pieces) {
+                oneSeq &= p.seq == d.pieces[0].seq;
+                oneStrand &= p.reversed == d.pieces[0].reversed;
+                lo = min(lo, p.start);
+                hi = max(hi, p.end);
+            }
+            char buf[96];
+            snprintf(buf, sizeof buf, "\t%lld\t%lld\t%s\t", (long long)d.cStart, (long long)d.cEnd, type);
+            string s = child->sequenceName(d.cseq) + string(buf) + child->name();
+            if (oneSeq) {
+                snprintf(buf, sizeof buf, "\t%lld\t%lld", (long long)lo, (long long)hi);
+                s += "\t" + string(parent->sequenceName(d.pieces[0].seq)) + buf;
+            } else {
+                s += "\t.\t.\t.";
+            }
+            s += oneStrand ? (d.pieces[0].reversed ? "\t-" : "\t+") : "\t.";
+            duplications.put(s + "\t" + to_string(d.maxCopies) + "\t" + to_string(d.pieces.size()) + "\n");
+        };
+        orderedParallel<ItemOut>(
+            classItems.size(), (int)threads,
+            [&](size_t k, int w) {
+                const Item &it = classItems[k];
+                const Genome *g = branches[it.branch];
+                ItemOut out;
+                ChildWalk walk(g, false, *dnaReaders[(size_t)w], *cursors[(size_t)w], false, out, &skipped[it.branch]);
+                forSequences(g, it.lo, it.hi, [&](uint32_t s, int64_t lo, int64_t hi) { walk.classWindow(s, lo, hi); });
+                return out;
+            },
+            [&](size_t k, ItemOut &out) {
+                const Item &it = classItems[k];
+                child = branches[it.branch];
+                parent = child->parent();
+                if (!chainer) chainer.reset(new Chainer(child, chainCursors, skipped[it.branch], onDup));
+                for (Coarse &c : out.coarse) chainer->feed(std::move(c));
+                if (!it.last) return;
+                chainer->finish();
+                string rlines;
+                const RearrangementCounts rc = rearrangements(chainer->blocks, child, rearrangementsOut ? &rlines : nullptr);
+                if (rearrangementsOut) rearrangementsOut.put(rlines);
+                if (blocksOut)
+                    for (const Coarse &b : chainer->blocks) {
+                        char buf[128];
+                        snprintf(buf, sizeof buf, "\t%lld\t%lld\t", (long long)b.cStart, (long long)b.cEnd);
+                        string line = child->sequenceName(b.cseq) + string(buf) + child->name() + "\t" + parent->sequenceName(b.pseq);
+                        snprintf(buf, sizeof buf, "\t%lld\t%lld\t%c\n", (long long)b.pStart, (long long)b.pEnd, b.reversed ? '-' : '+');
+                        blocksOut.put(line + buf);
+                    }
+                const vector<uint64_t> more = {chainer->blocks.size(), rc.inversions, rc.translocations, rc.transpositions,
+                                               rc.complex, rc.dcj, rc.nearDup, tandem, inPlace, dispersed};
+                string line = rowText[it.branch];
+                for (uint64_t v : more) line += "\t" + fmtCount(v);
+                cout << line << "\n";
+                chainer.reset();
+                tandem = inPlace = dispersed = 0;
+            });
         events.close();
         parentEvents.close();
         spectra.close();
         substitutions.close();
+        blocksOut.close();
+        rearrangementsOut.close();
+        duplications.close();
         cout.flush();
         if (!cout) throw runtime_error("write failed");
         return 0;

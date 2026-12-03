@@ -57,6 +57,9 @@ class CursorCache {
     void query(const Genome *g, int axis, uint32_t m, int64_t lo, int64_t hi, std::vector<lmap_hit> &out, bool clip = true);
     /* Whether any run of member m of `axis` overlaps [lo, hi): stops at the first. */
     bool any(const Genome *g, int axis, uint32_t m, int64_t lo, int64_t hi);
+    /* The runs of member m of `axis` overlapping [lo, hi), whole, in order of their start
+     * on that axis, each to visit until it returns false. */
+    void scan(const Genome *g, int axis, uint32_t m, int64_t lo, int64_t hi, const std::function<bool(const lmap_hit &)> &visit);
 
   private:
     lmap_cursor *cursor(const Genome *g, int axis, uint32_t m);
