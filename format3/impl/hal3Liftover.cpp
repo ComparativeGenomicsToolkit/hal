@@ -166,8 +166,7 @@ CursorCache::~CursorCache() {
     for (auto &e : _open) lmap_cursor_close(e.second.cursor);
 }
 
-void CursorCache::query(const Genome *g, int axis, uint32_t m, int64_t lo, int64_t hi, vector<lmap_hit> &out, bool clip) {
-    out.clear();
+lmap_cursor *CursorCache::cursor(const Genome *g, int axis, uint32_t m) {
     lmap_file *f = g->hgn();
     Key key = make_tuple(f, axis, m);
     auto it = _open.find(key);
@@ -185,7 +184,12 @@ void CursorCache::query(const Genome *g, int axis, uint32_t m, int64_t lo, int64
     } else if (it->second.use != _lru.begin()) {
         _lru.splice(_lru.begin(), _lru, it->second.use);
     }
-    lmap_cursor *c = it->second.cursor;
+    return it->second.cursor;
+}
+
+void CursorCache::query(const Genome *g, int axis, uint32_t m, int64_t lo, int64_t hi, vector<lmap_hit> &out, bool clip) {
+    out.clear();
+    lmap_cursor *c = cursor(g, axis, m);
     lmap_hit h, clipped;
     int rc = lmap_cursor_seek(c, lo, hi);
     while (rc == 0 && (rc = lmap_cursor_next(c, &h)) == 1) {
@@ -194,6 +198,20 @@ void CursorCache::query(const Genome *g, int axis, uint32_t m, int64_t lo, int64
         else if (lmap_hit_clip(&h, axis, lo, hi, &clipped)) out.push_back(clipped);
     }
     if (rc != 0) throw runtime_error("query failed on " + g->name());
+}
+
+bool CursorCache::any(const Genome *g, int axis, uint32_t m, int64_t lo, int64_t hi) {
+    if (lo >= hi) return false;
+    lmap_cursor *c = cursor(g, axis, m);
+    lmap_hit h;
+    int rc = lmap_cursor_seek(c, lo, hi);
+    while (rc == 0 && (rc = lmap_cursor_next(c, &h)) == 1) {
+        int64_t s = axis ? h.b : h.a;
+        if (s < hi && s + h.len > lo) return true;
+        rc = 0;
+    }
+    if (rc != 0) throw runtime_error("query failed on " + g->name());
+    return false;
 }
 
 void branchByChild(const Genome *child, uint32_t seq, int64_t lo, int64_t hi, bool clip, CursorCache &cursors,

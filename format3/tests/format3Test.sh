@@ -18,6 +18,9 @@
 #   - hal liftover --wig gives each target base the maximum of what hal liftover maps
 #     there (any pair of genomes, negative scores kept), and halWiggleLiftover's values
 #     where that works (a lineage, scores of zero or more)
+#   - hal mutations recovers a simulated branch's known mutations exactly (its table,
+#     every junction, the parent's copy numbers, the substitutions), and agrees with hal
+#     columns and with the junctions recomputed from the runs on every branch of r7
 #
 # usage: format3Test.sh BINDIR
 set -u
@@ -2795,6 +2798,577 @@ refuses "--union refuses to leave out a genome no input has" "$BIN/hal" merge --
 refuses "--union refuses to leave out a genome with children" "$BIN/hal" merge --union --exclude "$x" "$U/unx.hal" "$A" "$A"
 refuses "--threads without --union is refused" "$BIN/hal" merge --threads 2 "$TMP/mgx" "$TMP/fr_top" "$TMP/fr_sub.hal"
 rm -rf "$U"
+
+echo "hal mutations (each branch, from its runs alone):"
+# A branch with known mutations (mutsim, written with hal3Writer.h): a parent's pieces
+# rearranged into a child -- an inversion, a transposition, a translocation, tandem and
+# dispersed duplications, a contig join, a fission, deleted and unaligned sequences, a
+# deletion, an insertion and a replacement between pieces, a reversed sequence -- with
+# random substitutions and indels in each piece.  The table, every junction, every parent
+# stretch with other than one copy and the substitution matrix must be what it put there.
+cat >"$TMP/mutsim.cpp" <<'CPPEOF'
+/* A branch with known mutations, for hal mutations: a parent P (the root) and a child C
+ * built from pieces of P -- an inversion, a transposition, a translocation, tandem and
+ * dispersed duplications, a contig join, a fission, deleted and unaligned sequences,
+ * deletions, insertions and a replacement between pieces, a reversed sequence -- with
+ * random substitutions and indels inside each piece.  Writes the true alignment, and what
+ * hal mutations must report: its table row (from childBases on), every junction, the
+ * parent's stretches with other than one copy, and the substitution matrix. */
+#include "hal3/hal3Writer.h"
+#include <algorithm>
+#include <cstdio>
+#include <random>
+#include <string>
+#include <vector>
+using namespace std;
+using namespace hal3::api;
+
+static mt19937_64 rng;
+static long uni(long a, long b) { return uniform_int_distribution<long>(a, b)(rng); }   /* [a, b] */
+static double unit() { return uniform_real_distribution<double>(0, 1)(rng); }
+
+static char comp(char c) {
+    switch (c) {
+    case 'A': return 'T'; case 'C': return 'G'; case 'G': return 'C'; case 'T': return 'A';
+    case 'a': return 't'; case 'c': return 'g'; case 'g': return 'c'; case 't': return 'a';
+    default: return c;
+    }
+}
+static char up(char c) { return (char)toupper((unsigned char)c); }
+static char randBase() { char b = "ACGT"[uni(0, 3)]; return unit() < 0.3 ? (char)tolower(b) : b; }
+
+struct Elem {   /* a child base: its parent base (pseq -1: inserted), as the child reads it */
+    int pseq;
+    long ppos;
+    bool rev;
+    char base;
+};
+struct Row {    /* a junction, as hal mutations --events writes it */
+    long start, end;
+    string type;
+    int fs, ts;            /* -1: '.' */
+    long fp, tp;
+    bool frev, trev;
+    long del;
+};
+struct Site {   /* an indel inside a piece: child [cs, ce), parent gap [g0, g1) */
+    int cseq, pseq;
+    long cs, ce, g0, g1;
+    bool rev;
+};
+
+static vector<string> P, pname, cname;
+static vector<vector<int>> copies;
+static vector<vector<Elem>> C;
+static vector<vector<Row>> rows;
+static vector<Site> sites;
+
+/* A child sequence assembled piece by piece; each junction between pieces is given its
+ * type by hand, the scenario's design. */
+struct Child {
+    int c;
+    bool any = false;
+    long novelRun = 0;
+    int lastSeq = 0;
+    long lastExit = 0;
+    bool lastRev = false;
+    string pendingType;
+    Child(const string &name) {
+        c = (int)cname.size();
+        cname.push_back(name);
+        C.emplace_back();
+        rows.emplace_back();
+    }
+    void novel(long n) {
+        for (long k = 0; k < n; k++) C[c].push_back(Elem{-1, 0, false, randBase()});
+        novelRun += n;
+    }
+    /* [s, e) of parent sequence p, reversed or not; type: the junction before it */
+    void piece(int p, long s, long e, bool rev, const string &type, const string &startType = "childEnd") {
+        long entry = rev ? e : s;
+        long here = (long)C[c].size();
+        if (!any) {
+            long head = rev ? (long)P[p].size() - e : s;
+            rows[c].push_back(Row{0, here, startType, -1, p, 0, entry, false, rev, startType == "childEnd" ? head : 0});
+        } else {
+            long del = 0;
+            if (type == "deletion" || type == "replacement") del = lastRev ? lastExit - entry : entry - lastExit;
+            if (type == "contigJoin")
+                del = (lastRev ? lastExit : (long)P[lastSeq].size() - lastExit) + (rev ? (long)P[p].size() - entry : entry);
+            rows[c].push_back(Row{here - novelRun, here, type, lastSeq, p, lastExit, entry, lastRev, rev, del});
+        }
+        /* the content, forward on the parent, with indels and substitutions at sites at
+         * least 5 bases from the piece's ends and 3 aligned bases apart */
+        vector<Elem> v;
+        vector<Site> mine;
+        long last = s;
+        for (long q = s; q < e;) {
+            if (q >= s + 5 && q < e - 5 && q - last >= 3 && unit() < 0.012) {
+                double r = unit();
+                if (r < 0.55) {   /* a substitution */
+                    char b = P[p][q];
+                    if (up(b) != 'N') {
+                        char nb;
+                        do nb = "ACGT"[uni(0, 3)]; while (nb == up(b));
+                        v.push_back(Elem{p, q, false, unit() < 0.3 ? (char)tolower(nb) : nb});
+                        q++;
+                        last = q;
+                        continue;
+                    }
+                } else {
+                    long lens[3] = {uni(1, 10), uni(11, 100), uni(101, 400)};
+                    double w = unit();
+                    auto len = [&]() { return w < 0.7 ? lens[0] : w < 0.95 ? lens[1] : lens[2]; };
+                    long ins = 0, del = 0;
+                    if (r < 0.7) ins = len();
+                    else if (r < 0.9) del = len();
+                    else { ins = uni(1, 20); del = uni(1, 20); }
+                    del = min(del, e - 5 - q - 1);
+                    if (ins > 0 || del > 0) {
+                        long x = (long)v.size();
+                        for (long k = 0; k < ins; k++) v.push_back(Elem{-1, 0, false, randBase()});
+                        mine.push_back(Site{c, p, x, x + ins, q, q + del, false});
+                        q += del;
+                        last = q;
+                        v.push_back(Elem{p, q, false, P[p][q]});
+                        q++;
+                        continue;
+                    }
+                }
+            }
+            v.push_back(Elem{p, q, false, P[p][q]});
+            q++;
+        }
+        const long n = (long)v.size();
+        if (rev) {
+            reverse(v.begin(), v.end());
+            for (Elem &x : v) {
+                x.base = comp(x.base);
+                if (x.pseq >= 0) x.rev = true;
+            }
+            for (Site &st : mine) {
+                long cs = n - st.ce, ce = n - st.cs;
+                st.cs = cs;
+                st.ce = ce;
+                st.rev = true;
+            }
+        }
+        for (Site &st : mine) {
+            st.cs += here;
+            st.ce += here;
+            sites.push_back(st);
+        }
+        C[c].insert(C[c].end(), v.begin(), v.end());
+        any = true;
+        novelRun = 0;
+        lastSeq = p;
+        lastExit = rev ? s : e;
+        lastRev = rev;
+    }
+    void end(const string &type = "childEnd") {
+        long here = (long)C[c].size();
+        if (!any) {
+            rows[c].push_back(Row{0, here, "unalignedSequence", -1, -1, 0, 0, false, false, 0});
+            return;
+        }
+        long tail = lastRev ? lastExit : (long)P[lastSeq].size() - lastExit;
+        rows[c].push_back(Row{here - novelRun, here, type, lastSeq, -1, lastExit, 0, lastRev, false, type == "childEnd" ? tail : 0});
+    }
+};
+
+int main(int argc, char **argv) {
+    if (argc != 4) {
+        fprintf(stderr, "usage: mutsim SEED DIR TRUTH_PREFIX\n");
+        return 1;
+    }
+    rng.seed(strtoull(argv[1], nullptr, 10));
+    const string dir = argv[2], out = argv[3];
+    /* the parent: 13 sequences, soft-masked stretches, an N stretch in two */
+    for (int i = 0; i < 13; i++) {
+        pname.push_back("P" + to_string(i));
+        string s((size_t)uni(4000, 9000), 'A');
+        for (char &b : s) b = "ACGT"[uni(0, 3)];
+        for (int k = 0; k < 4; k++) {
+            long a = uni(0, (long)s.size() - 300), n = uni(20, 300);
+            for (long j = a; j < a + n; j++) s[(size_t)j] = (char)tolower(s[(size_t)j]);
+        }
+        if (i == 1 || i == 12)
+            for (long j = 1000; j < 1040; j++) s[(size_t)j] = 'N';
+        P.push_back(s);
+    }
+    auto L = [&](int p) { return (long)P[p].size(); };
+    auto cut = [&](int p, double f) { return (long)(L(p) * f); };
+    {   /* an inversion: A -B C */
+        Child x("C0");
+        x.piece(0, 0, cut(0, .3), false, "");
+        x.piece(0, cut(0, .3), cut(0, .6), true, "strandChange");
+        x.piece(0, cut(0, .6), L(0), false, "strandChange");
+        x.end();
+    }
+    {   /* a transposition: A C B D */
+        Child x("C1");
+        x.piece(1, 0, cut(1, .25), false, "");
+        x.piece(1, cut(1, .5), cut(1, .75), false, "forwardJump");
+        x.piece(1, cut(1, .25), cut(1, .5), false, "backwardJump");
+        x.piece(1, cut(1, .75), L(1), false, "forwardJump");
+        x.end();
+    }
+    {   /* a translocation: P2 = A B, P3 = C D into A D and C B */
+        Child x("C2");
+        x.piece(2, 0, cut(2, .4), false, "");
+        x.piece(3, cut(3, .5), L(3), false, "sequenceChange");
+        x.end();
+        Child y("C3");
+        y.piece(3, 0, cut(3, .5), false, "");
+        y.piece(2, cut(2, .4), L(2), false, "sequenceChange");
+        y.end();
+    }
+    {   /* a tandem duplication of [.4, .6) */
+        Child x("C4");
+        x.piece(4, 0, cut(4, .6), false, "");
+        x.piece(4, cut(4, .4), L(4), false, "backwardJump");
+        x.end();
+    }
+    {   /* A B C D E into A B C B E: B dispersed, D deleted */
+        Child x("C5");
+        x.piece(5, 0, cut(5, .6), false, "");
+        x.piece(5, cut(5, .2), cut(5, .4), false, "backwardJump");
+        x.piece(5, cut(5, .8), L(5), false, "forwardJump");
+        x.end();
+    }
+    {   /* P6 and P7 joined, past 7 deleted bases at P6's end and 3 at P7's start */
+        Child x("C6");
+        x.piece(6, 0, L(6) - 7, false, "");
+        x.piece(7, 3, L(7), false, "contigJoin");
+        x.end();
+    }
+    {   /* P8 in two (a fission) */
+        Child x("C7");
+        x.piece(8, 0, cut(8, .45), false, "");
+        x.end("childEndInside");
+        Child y("C8");
+        y.piece(8, cut(8, .45), L(8), false, "", "childEndInside");
+        y.end();
+    }
+    {   /* P9 deleted; an unaligned sequence */
+        Child x("C9");
+        x.novel(2000);
+        x.end();
+    }
+    {   /* between pieces: a deletion, an insertion of 300, a replacement */
+        Child x("C10");
+        x.piece(10, 0, cut(10, .2), false, "");
+        x.piece(10, cut(10, .35), cut(10, .5), false, "deletion");
+        x.novel(300);
+        x.piece(10, cut(10, .5), cut(10, .7), false, "insertion");
+        x.novel(25);
+        x.piece(10, cut(10, .75), L(10), false, "replacement");
+        x.end();
+    }
+    {   /* P11 reversed whole, between inserted bases */
+        Child x("C11");
+        x.novel(50);
+        x.piece(11, 0, L(11), true, "");
+        x.novel(20);
+        x.end();
+    }
+    {   /* P12 but 5 bases at its start and 9 at its end */
+        Child x("C12");
+        x.piece(12, 5, L(12) - 9, false, "");
+        x.end();
+    }
+
+    /* copies of each parent base; the sites become junctions (a gap with a copy
+     * elsewhere is a forward jump, not a deletion) */
+    copies.resize(P.size());
+    for (size_t p = 0; p < P.size(); p++) copies[p].assign(P[p].size(), 0);
+    long aligned = 0;
+    unsigned long pairs[5][5] = {};
+    auto code = [](char b) { b = up(b); return b == 'A' ? 0 : b == 'C' ? 1 : b == 'G' ? 2 : b == 'T' ? 3 : 4; };
+    for (auto &v : C)
+        for (const Elem &x : v)
+            if (x.pseq >= 0) {
+                copies[(size_t)x.pseq][(size_t)x.ppos]++;
+                aligned++;
+                pairs[code(P[(size_t)x.pseq][(size_t)x.ppos])][code(x.rev ? comp(x.base) : x.base)]++;
+            }
+    for (const Site &st : sites) {
+        bool covered = false;
+        for (long q = st.g0; q < st.g1; q++) covered |= copies[(size_t)st.pseq][(size_t)q] > 0;
+        string type = st.g1 == st.g0 ? "insertion" : covered ? "forwardJump" : st.ce == st.cs ? "deletion" : "replacement";
+        Row r{st.cs, st.ce, type, st.pseq, st.pseq, st.rev ? st.g1 : st.g0, st.rev ? st.g0 : st.g1, st.rev, st.rev,
+              covered ? 0 : st.g1 - st.g0};
+        rows[(size_t)st.cseq].push_back(r);
+    }
+
+    /* the alignment */
+    try {
+        Fragment f(dir);
+        vector<SequenceDef> pd, cd;
+        for (size_t p = 0; p < P.size(); p++) pd.push_back({pname[p], L((int)p)});
+        for (size_t c = 0; c < C.size(); c++) cd.push_back({cname[c], (int64_t)C[c].size()});
+        GenomeWriter wp(f.genomesDir(), "P", "", pd, {});
+        for (auto &s : P) wp.addDna(s.data(), (int64_t)s.size());
+        f.add(wp.finish());
+        GenomeWriter wc(f.genomesDir(), "C", "P", cd, pd);
+        for (size_t c = 0; c < C.size(); c++) {
+            const vector<Elem> &v = C[c];
+            for (size_t i = 0; i < v.size();) {
+                if (v[i].pseq < 0) { i++; continue; }
+                size_t j = i + 1;
+                while (j < v.size() && v[j].pseq == v[i].pseq && v[j].rev == v[i].rev &&
+                       v[j].ppos == v[j - 1].ppos + (v[i].rev ? -1 : 1))
+                    j++;
+                long ps = v[i].rev ? v[j - 1].ppos : v[i].ppos;
+                wc.addRun((uint32_t)c, (int64_t)i, (uint32_t)v[i].pseq, ps, (int64_t)(j - i), v[i].rev);
+                i = j;
+            }
+            string s;
+            for (const Elem &x : v) s += x.base;
+            wc.addDna(s.data(), (int64_t)s.size());
+        }
+        f.add(wc.finish(), 0.1);
+        f.finish();
+    } catch (Error &e) {
+        fprintf(stderr, "mutsim: %s\n", e.what());
+        return 1;
+    }
+
+    /* the truth */
+    FILE *ev = fopen((out + ".events").c_str(), "w");
+    long n[64] = {}, ins[64] = {}, dl[64] = {};
+    vector<string> types = {"insertion", "deletion", "replacement", "forwardJump", "backwardJump", "strandChange",
+                            "sequenceChange", "contigJoin", "childEnd", "childEndInside", "unalignedSequence"};
+    long childBases = 0;
+    for (size_t c = 0; c < C.size(); c++) {
+        childBases += (long)C[c].size();
+        sort(rows[c].begin(), rows[c].end(), [](const Row &a, const Row &b) { return a.start < b.start; });
+        for (const Row &r : rows[c]) {
+            size_t t = (size_t)(find(types.begin(), types.end(), r.type) - types.begin());
+            n[t]++;
+            ins[t] += r.end - r.start;
+            dl[t] += r.del;
+            fprintf(ev, "%s\t%ld\t%ld\t%s\tC", cname[c].c_str(), r.start, r.end, r.type.c_str());
+            if (r.fs < 0) fprintf(ev, "\t.\t.\t.");
+            else fprintf(ev, "\t%s\t%ld\t%c", pname[(size_t)r.fs].c_str(), r.fp, r.frev ? '-' : '+');
+            if (r.ts < 0) fprintf(ev, "\t.\t.\t.");
+            else fprintf(ev, "\t%s\t%ld\t%c", pname[(size_t)r.ts].c_str(), r.tp, r.trev ? '-' : '+');
+            fprintf(ev, "\t%ld\t%ld\n", r.end - r.start, r.del);
+        }
+    }
+    fclose(ev);
+    FILE *pe = fopen((out + ".parent").c_str(), "w");
+    long parentBases = 0, deleted = 0, dup = 0, gained = 0, deletedSeqs = 0;
+    for (size_t p = 0; p < P.size(); p++) {
+        const long len = L((int)p);
+        parentBases += len;
+        for (long i = 0; i < len;) {
+            long j = i;
+            int k = copies[p][(size_t)i];
+            while (j < len && copies[p][(size_t)j] == k) j++;
+            if (k == 0) deleted += j - i;
+            if (k >= 2) { dup += j - i; gained += (j - i) * (k - 1); }
+            if (k != 1) {
+                string type = k > 1 ? "duplicated" : i == 0 && j == len ? "deletedSequence"
+                                                   : i == 0 || j == len ? "deletedAtEnd" : "deleted";
+                if (type == "deletedSequence") deletedSeqs++;
+                fprintf(pe, "%s\t%ld\t%ld\t%s\tC\t%d\n", pname[p].c_str(), i, j, type.c_str(), k);
+            }
+            i = j;
+        }
+    }
+    fclose(pe);
+    FILE *su = fopen((out + ".subs").c_str(), "w");
+    unsigned long m = 0, ts = 0, tv = 0, np = 0;
+    for (int i = 0; i < 5; i++)
+        for (int j = 0; j < 5; j++) {
+            fprintf(su, "C\t%c\t%c\t%lu\n", "ACGTN"[i], "ACGTN"[j], pairs[i][j]);
+            if (i == 4 || j == 4) np += pairs[i][j];
+            else if (i == j) m += pairs[i][j];
+            else if ((i == 0 || i == 2) == (j == 0 || j == 2)) ts += pairs[i][j];
+            else tv += pairs[i][j];
+        }
+    fclose(su);
+    FILE *tb = fopen((out + ".table").c_str(), "w");
+    fprintf(tb, "%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%lu\t%lu\t%lu\t%lu", childBases, parentBases, aligned, childBases - aligned,
+            deleted, dup, gained, m, ts, tv, np);
+    fprintf(tb, "\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld", n[0], ins[0], n[1], dl[1], n[2], ins[2], dl[2]);
+    fprintf(tb, "\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\n", n[3], n[4], n[5], n[6], n[7], n[9], n[10], deletedSeqs);
+    fclose(tb);
+    return 0;
+}
+CPPEOF
+check "the simulator builds (hal3/hal3Writer.h)" \
+    ${CXX:-g++} -std=c++11 -O1 -I"$ROOT/format3/inc" "$TMP/mutsim.cpp" -o "$TMP/mutsim" \
+    "$ROOT/lib/libHal3.a" "$TB/libtwobit64.a" "$LM/libliftmap.a" -lz -lpthread $curl
+mok=0; mn=0
+for mseed in 1 2 3 4 5 6; do
+    mn=$((mn + 1)); M="$TMP/ms$mseed"; rm -rf "$M"
+    mthreads=(); [ $((mseed % 2)) -eq 0 ] && mthreads=(--threads 3 --chunk 997)   # pieces cut mid-sequence
+    "$TMP/mutsim" $mseed "$M" "$M.t" && "$BIN/hal" mutations "$M" "${mthreads[@]}" --events "$M.ev" --parentEvents "$M.pe" \
+        --substitutions "$M.su" --spectra "$M.sp" >"$M.tab" 2>"$M.err" &&
+        cut -f4- "$M.tab" | tail -n +2 | cmp -s - "$M.t.table" && tail -n +2 "$M.ev" | cmp -s - "$M.t.events" &&
+        tail -n +2 "$M.pe" | cmp -s - "$M.t.parent" && tail -n +2 "$M.su" | cmp -s - "$M.t.subs" && mok=$((mok + 1))
+done
+check "$mn simulated branches: the table, every junction, the parent's stretches and the substitutions, exactly" test $mok -eq $mn
+M="$TMP/ms1"
+check "... with $(grep -c . "$M.t.events") junctions in one of them, of $(cut -f4 "$M.t.events" | sort -u | wc -l) kinds" \
+    test "$(cut -f4 "$M.t.events" | sort -u | wc -l)" -eq 11
+check "--spectra: the events' indel lengths, counted" \
+    cmp <(awk -F'\t' '$4 ~ /^(insertion|deletion|replacement)$/ {print $5 "\t" $4 "\t" $12 "\t" $13}' "$M.ev" | sort | uniq -c |
+          awk '{print $2 "\t" $3 "\t" $4 "\t" $5 "\t" $1}' | sort) <(tail -n +2 "$M.sp" | sort)
+
+# On r7 (halRandGen: duplications everywhere), every branch, by two other routes: the base
+# counts and pairs from hal columns (each base against its parent's), and the junctions
+# again from hal stats --runs by the definitions
+cat >"$TMP/mutcols.py" <<'PYEOF'
+import sys, collections
+cols, table, subs = sys.argv[1:4]
+COMP = str.maketrans("ACGTacgt", "TGCAtgca")
+rows, hdr = {}, None
+for line in open(table):
+    f = line.rstrip("\n").split("\t")
+    if hdr is None:
+        hdr = f
+        continue
+    rows[f[0]] = dict(zip(hdr, f))
+children = collections.defaultdict(list)
+for g, r in rows.items(): children[r["parent"]].append(g)
+n = collections.defaultdict(collections.Counter)   # genome -> aligned, deleted, ...
+pairs = collections.Counter()
+code = lambda b: b if b in "ACGT" else "N"
+for line in open(cols):
+    es = [e.split("|") for e in line.rstrip("\n").split("\t")[2:]]
+    gs = [e[0].split(".", 1)[0] for e in es]
+    kids = collections.defaultdict(collections.Counter)
+    for i, e in enumerate(es):
+        if e[4] == "-" or gs[i] not in rows: continue
+        j = int(e[4])
+        kids[j][gs[i]] += 1
+        n[gs[i]]["alignedBases"] += 1
+        pb, cb = es[j][3].upper(), e[3].upper()
+        if es[j][2] == "-": pb, cb = pb.translate(COMP), cb.translate(COMP)
+        pairs[(gs[i], code(pb), code(cb))] += 1
+    for j in range(len(es)):
+        for g in children.get(gs[j], ()):
+            k = kids[j][g]
+            if k == 0: n[g]["deletedBases"] += 1
+            elif k > 1:
+                n[g]["duplicatedBases"] += 1
+                n[g]["gainedCopies"] += k - 1
+bad = [g for g in rows for key in ("alignedBases", "deletedBases", "duplicatedBases", "gainedCopies")
+       if int(rows[g][key]) != n[g][key]]
+for line in open(subs):
+    f = line.rstrip("\n").split("\t")
+    if f[0] != "genome" and int(f[3]) != pairs[(f[0], f[1], f[2])]: bad.append(f[0])
+print("ok" if rows and not bad else "DIFFERENT " + " ".join(sorted(set(bad))))
+PYEOF
+cat >"$TMP/mutruns.py" <<'PYEOF'
+import sys, collections
+runsf, cstats, pstats, events, genome = sys.argv[1:6]
+def sizes(path):   # hal stats --sequenceStats
+    out = collections.OrderedDict()
+    for line in open(path):
+        f = line.strip().split(", ")
+        if len(f) > 1 and f[1].isdigit(): out[f[0]] = int(f[1])
+    return out
+csize, psize = sizes(cstats), sizes(pstats)
+runs, cover = collections.defaultdict(list), collections.defaultdict(list)
+for line in open(runsf):
+    c, s, e, ps, _, st = line.rstrip("\n").split("\t")
+    p, pp = ps.rsplit(":", 1)
+    s, e, pp = int(s), int(e), int(pp)
+    runs[c].append((s, e, p, pp, st == "-"))
+    cover[p].append((pp, pp + e - s))
+prefix = {}   # parent sequence -> bases with a copy, before each position
+for p, iv in cover.items():
+    d = [0] * (psize[p] + 1)
+    for a, b in iv:
+        d[a] += 1
+        d[b] -= 1
+    pre, run = [0], 0
+    for x in range(psize[p]):
+        run += d[x]
+        pre.append(pre[-1] + (run > 0))
+    prefix[p] = pre
+copied = lambda p, lo, hi: p in prefix and prefix[p][hi] > prefix[p][lo]
+exit_ = lambda r: (r[2], r[3] if r[4] else r[3] + r[1] - r[0], "-" if r[4] else "+")
+entry = lambda r: (r[2], r[3] + r[1] - r[0] if r[4] else r[3], "-" if r[4] else "+")
+def past(side):    # the parent bases past side, in its direction: how many; none copied?
+    p, pos, st = side
+    lo, hi = (0, pos) if st == "-" else (pos, psize[p])
+    return hi - lo, not copied(p, lo, hi)
+def before(side):
+    p, pos, st = side
+    lo, hi = (pos, psize[p]) if st == "-" else (0, pos)
+    return hi - lo, not copied(p, lo, hi)
+out = []
+def row(c, s, e, t, f, to, dl):
+    j = lambda x: "\t".join(map(str, x)) if x else ".\t.\t."
+    out.append("%s\t%d\t%d\t%s\t%s\t%s\t%s\t%d\t%d" % (c, s, e, t, genome, j(f), j(to), e - s, dl))
+for c, L in csize.items():
+    if L == 0: continue
+    m = []
+    for r in sorted(runs.get(c, [])):   # a run stored in pieces is one run
+        if m:
+            q = m[-1]
+            if r[0] == q[1] and r[2] == q[2] and r[4] == q[4] and (r[3] + r[1] - r[0] == q[3] if r[4] else r[3] == q[3] + q[1] - q[0]):
+                m[-1] = (q[0], r[1], q[2], r[3] if r[4] else q[3], q[4])
+                continue
+        m.append(r)
+    if not m:
+        row(c, 0, L, "unalignedSequence", None, None, 0)
+        continue
+    k, clear = before(entry(m[0]))
+    row(c, 0, m[0][0], "childEnd" if clear else "childEndInside", None, entry(m[0]), k if clear else 0)
+    for r1, r2 in zip(m, m[1:]):
+        f, t, s, e, dl = exit_(r1), entry(r2), r1[1], r2[0], 0
+        if f[0] == t[0] and f[2] == t[2]:
+            d = f[1] - t[1] if f[2] == "-" else t[1] - f[1]
+            lo = t[1] if f[2] == "-" else f[1]
+            if d < 0: ty = "backwardJump"
+            elif d > 0 and copied(f[0], lo, lo + d): ty = "forwardJump"
+            else:
+                ty = "insertion" if d == 0 else "deletion" if s == e else "replacement"
+                dl = d
+        elif f[0] == t[0]: ty = "strandChange"
+        else:
+            (k1, c1), (k2, c2) = past(f), before(t)
+            ty, dl = ("contigJoin", k1 + k2) if c1 and c2 else ("sequenceChange", 0)
+        row(c, s, e, ty, f, t, dl)
+    k, clear = past(exit_(m[-1]))
+    row(c, m[-1][1], L, "childEnd" if clear else "childEndInside", exit_(m[-1]), None, k if clear else 0)
+got = [l.rstrip("\n") for l in open(events) if not l.startswith("#") and l.split("\t")[4] == genome]
+print("ok" if out and got == out else "DIFFERENT %d %d" % (len(got), len(out)))
+PYEOF
+M="$TMP/r7.hdf5"
+"$BIN/hal" mutations "$M" --events "$TMP/mr7.ev" --parentEvents "$TMP/mr7.pe" --substitutions "$TMP/mr7.su" >"$TMP/mr7.tab" 2>/dev/null
+"$BIN/hal" columns "$M" "$TMP/mr7.cols" --leafInsertions >/dev/null 2>&1
+check "r7, every branch: aligned, deleted, duplicated bases, copies gained and pairs as hal columns has them" \
+    test "$(python3 "$TMP/mutcols.py" "$TMP/mr7.cols" "$TMP/mr7.tab" "$TMP/mr7.su")" = ok
+mok=0; mn=0
+for mg in $(tail -n +2 "$TMP/mr7.tab" | cut -f1); do
+    mn=$((mn + 1))
+    "$BIN/hal" stats "$M" --runs "$mg" >"$TMP/mr.runs"
+    "$BIN/hal" stats "$M" --sequenceStats "$mg" >"$TMP/mr.cs"
+    "$BIN/hal" stats "$M" --sequenceStats "$("$BIN/hal" stats "$M" --parent "$mg")" >"$TMP/mr.ps"
+    [ "$(python3 "$TMP/mutruns.py" "$TMP/mr.runs" "$TMP/mr.cs" "$TMP/mr.ps" "$TMP/mr7.ev" "$mg")" = ok ] && mok=$((mok + 1))
+done
+check "r7, $mn branches: every junction as the runs give it, line for line" test $mok -eq $mn
+check "r7: the junctions' inserted bases and the parent's stretches add up to the table's" \
+    test "$(awk -F'\t' 'FNR == 1 {f++} f == 1 && FNR > 1 {i[$5] += $12}
+                         f == 2 && FNR > 1 {if ($6 == 0) d[$5] += $3 - $2; else {u[$5] += $3 - $2; c[$5] += ($3 - $2) * ($6 - 1)}}
+                         f == 3 && FNR > 1 && ($7 != i[$1] + 0 || $8 != d[$1] + 0 || $9 != u[$1] + 0 || $10 != c[$1] + 0) {bad++}
+                         END {print bad + 0}' "$TMP/mr7.ev" "$TMP/mr7.pe" "$TMP/mr7.tab")" = 0
+check "--threads 3 with small pieces: the same table and files" \
+    bash -c "'$BIN/hal' mutations '$M' --threads 3 --chunk 3001 --events '$TMP/mr7t.ev.gz' --parentEvents '$TMP/mr7t.pe' --substitutions '$TMP/mr7t.su' |
+             cmp -s - '$TMP/mr7.tab' && gzip -dc '$TMP/mr7t.ev.gz' | cmp -s - '$TMP/mr7.ev' && cmp -s '$TMP/mr7t.pe' '$TMP/mr7.pe' && cmp -s '$TMP/mr7t.su' '$TMP/mr7.su'"
+mgs=($(tail -n +2 "$TMP/mr7.tab" | cut -f1))
+check "--genomes: those branches' rows, in the alignment's order" \
+    cmp <("$BIN/hal" mutations "$M" --genomes "${mgs[4]},${mgs[1]}") <(sed -n "1p;3p;6p" "$TMP/mr7.tab")
+refuses "--genomes with the root" "$BIN/hal" mutations "$M" --genomes "$("$BIN/hal" stats "$M" --root)"
+refuses "--genomes with a genome not there" "$BIN/hal" mutations "$M" --genomes nonesuch
+refuses "--threads 0" "$BIN/hal" mutations "$M" --threads 0
 
 echo "open files (a directory alignment's members share a pool of descriptors):"
 # the same output with the open-file limit below two per genome, and with a pool of 2

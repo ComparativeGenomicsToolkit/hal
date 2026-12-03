@@ -55,8 +55,11 @@ class CursorCache {
     /* The runs of member m of `axis` of g's .hgn overlapping [lo, hi), clipped to it
      * (clip false: whole). */
     void query(const Genome *g, int axis, uint32_t m, int64_t lo, int64_t hi, std::vector<lmap_hit> &out, bool clip = true);
+    /* Whether any run of member m of `axis` overlaps [lo, hi): stops at the first. */
+    bool any(const Genome *g, int axis, uint32_t m, int64_t lo, int64_t hi);
 
   private:
+    lmap_cursor *cursor(const Genome *g, int axis, uint32_t m);
     typedef std::tuple<lmap_file *, int, uint32_t> Key;
     struct KeyHash {
         size_t operator()(const Key &k) const {
