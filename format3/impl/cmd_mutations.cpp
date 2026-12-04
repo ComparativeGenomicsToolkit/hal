@@ -4,8 +4,9 @@
  * The branch above genome C (its parent P) is C's runs: maximal gapless colinear
  * stretches pairing C's bases with P's.  A C base has at most one P base; a P base has
  * any number of C bases (its copies).  Everything here is a function of those runs and
- * the two genomes' DNA -- not of siblings, nor of how anything else is cut -- and exact:
- * no thresholds, no merging of nearby gaps (notes: mutations-design.md).
+ * the two genomes' DNA -- not of siblings (but for --ancestors), nor of how anything else
+ * is cut -- and exact: no thresholds, no merging of nearby gaps (notes:
+ * mutations-design.md).
  *
  * Bases, each counted once:
  *   C's bases are aligned (they have a P base) or inserted;
@@ -55,6 +56,14 @@
  *   Duplications: the duplicated pieces between two single-copy pieces, together: tandem
  *   when they hold two copies of some parent base; inPlace when the single-copy pieces
  *   around them chain and they lie between those, colinear; else dispersed.
+ *
+ * Ancestors (--ancestors), the one place siblings meet: each pair of consecutive blocks
+ * along a child sequence joins two points of the parent, each on a side (where the child
+ * leaves the parent, and where it returns); a point past which the child has no block of
+ * that parent sequence is put at the sequence's end.  A join every child of an ancestor
+ * has, the ancestor lacks: between two of its sequence ends it is a missed join (its
+ * reconstruction could have joined them), else unsupported (its own adjacency there is in
+ * none of its children).  Reported only: no branch's counts change.
  *
  * Work is cut into pieces of each genome (C's for the junctions and pairs, P's for the
  * copy numbers), done on threads and taken in order: the output is the same for any
@@ -148,6 +157,18 @@ static const char *MUTATIONS_USAGE =
     "                     chrom start end type genome parentSeq parentStart parentEnd strand\n"
     "                     copies pieces (type tandem, inPlace or dispersed; the parent span\n"
     "                     and strand '.' when its pieces are on several)\n"
+    "  --ancestors F      each ancestor with two or more children, when all their branches are\n"
+    "                     done (see --genomes): the joins every child has that it lacks.  A\n"
+    "                     join: two consecutive blocks along a child sequence, the two parent\n"
+    "                     points where it leaves the parent and returns, each on its side (a\n"
+    "                     point with no block past it on that parent sequence is put at the\n"
+    "                     sequence's end).  genome children sequences childJoins (each\n"
+    "                     child's) missedJoins (both points sequence ends: the ancestor could\n"
+    "                     have joined those sequences) unsupportedJoins (the others: its own\n"
+    "                     adjacency there is in no child).  Branch counts are unchanged\n"
+    "  --ancestorJoins F  those joins, as BED in the ancestor's coordinates: chrom start end\n"
+    "                     type genome fromSeq fromPos fromStrand toSeq toPos toStrand, as\n"
+    "                     --events (type missedJoin or unsupportedJoin)\n"
     "                     (an output name ending .gz is BGZF)\n"
     "  --threads N        on N threads (default 1); the output is the same for any N\n"
     "  -h, --help\n";
@@ -800,11 +821,31 @@ struct RearrangementCounts {
     uint64_t inversions = 0, translocations = 0, transpositions = 0, complex = 0, dcj = 0, nearDup = 0;
 };
 
+/* A point of the parent, between bases pos - 1 and pos of sequence seq, and the side a
+ * block lies on: right (the block starts there) or left (it ends there). */
+struct HalfPoint {
+    uint32_t seq;
+    int64_t pos;
+    bool right;
+    bool operator<(const HalfPoint &o) const {
+        return seq != o.seq ? seq < o.seq : pos != o.pos ? pos < o.pos : right < o.right;
+    }
+    bool operator==(const HalfPoint &o) const { return seq == o.seq && pos == o.pos && right == o.right; }
+};
+/* Two points of the parent that a child joins (two consecutive blocks along a child
+ * sequence), the lesser first. */
+struct Join {
+    HalfPoint a, b;
+    bool operator<(const Join &o) const { return a == o.a ? b < o.b : a < o.a; }
+    bool operator==(const Join &o) const { return a == o.a && b == o.b; }
+};
+
 /* The adjacency graph of a branch's blocks (in child order): its components, counted, and
  * each one's child adjacencies and child sequence ends as lines (with a component number,
- * in child order of first appearance) when lines is given.  Block b's ends are 2b (its
- * start on the parent) and 2b + 1. */
-RearrangementCounts rearrangements(const vector<Coarse> &blocks, const Genome *child, string *lines) {
+ * in child order of first appearance) when lines is given; its joins when joins is given
+ * (a block end with no block beyond it on its parent sequence put at the sequence's end).
+ * Block b's ends are 2b (its start on the parent) and 2b + 1. */
+RearrangementCounts rearrangements(const vector<Coarse> &blocks, const Genome *child, string *lines, vector<Join> *joins) {
     const Genome *parent = child->parent();
     const size_t n = blocks.size();
     vector<int64_t> cp(2 * n, -1), pp(2 * n, -1);   /* each end's neighbour along the child, the parent */
@@ -827,6 +868,21 @@ RearrangementCounts rearrangements(const vector<Coarse> &blocks, const Genome *c
             throw runtime_error("internal error: two single-copy blocks of " + child->name() + " overlap on its parent");
         pp[2 * a + 1] = (int64_t)(2 * b);
         pp[2 * b] = (int64_t)(2 * a + 1);
+    }
+    if (joins) {
+        auto half = [&](size_t v) {
+            const Coarse &b = blocks[v / 2];
+            const bool low = v % 2 == 0;
+            HalfPoint h{b.pseq, low ? b.pStart : b.pEnd, low};
+            if (pp[v] < 0) h.pos = low ? 0 : parent->sequenceLength(b.pseq);
+            return h;
+        };
+        for (size_t v = 0; v < 2 * n; v++)
+            if (cp[v] > (int64_t)v) {
+                Join j{half(v), half((size_t)cp[v])};
+                if (j.b < j.a) swap(j.a, j.b);
+                joins->push_back(j);
+            }
     }
 
     struct Component {
@@ -967,9 +1023,12 @@ RearrangementCounts rearrangements(const vector<Coarse> &blocks, const Genome *c
 int main_mutations(int argc, char **argv) {
     return runCommand("mutations", [&]() {
         string genomesOpt, eventsPath, parentEventsPath, spectraPath, substitutionsPath, blocksPath, rearrangementsPath,
-            duplicationsPath;
+            duplicationsPath, ancestorsPath, ancestorJoinsPath;
         int64_t threads = 1, chunk = 10 << 20;
-        enum { GENOMES = 1000, EVENTS, PARENT_EVENTS, SPECTRA, SUBSTITUTIONS, BLOCKS, REARRANGEMENTS, DUPLICATIONS, THREADS, CHUNK };
+        enum {
+            GENOMES = 1000, EVENTS, PARENT_EVENTS, SPECTRA, SUBSTITUTIONS, BLOCKS, REARRANGEMENTS, DUPLICATIONS, ANCESTORS,
+            ANCESTOR_JOINS, THREADS, CHUNK
+        };
         static const option longOpts[] = {{"genomes", required_argument, nullptr, GENOMES},
                                           {"events", required_argument, nullptr, EVENTS},
                                           {"parentEvents", required_argument, nullptr, PARENT_EVENTS},
@@ -978,6 +1037,8 @@ int main_mutations(int argc, char **argv) {
                                           {"blocks", required_argument, nullptr, BLOCKS},
                                           {"rearrangements", required_argument, nullptr, REARRANGEMENTS},
                                           {"duplications", required_argument, nullptr, DUPLICATIONS},
+                                          {"ancestors", required_argument, nullptr, ANCESTORS},
+                                          {"ancestorJoins", required_argument, nullptr, ANCESTOR_JOINS},
                                           {"threads", required_argument, nullptr, THREADS},
                                           {"chunk", required_argument, nullptr, CHUNK},
                                           {"help", no_argument, nullptr, 'h'},
@@ -993,6 +1054,8 @@ int main_mutations(int argc, char **argv) {
             case BLOCKS: blocksPath = optarg; break;
             case REARRANGEMENTS: rearrangementsPath = optarg; break;
             case DUPLICATIONS: duplicationsPath = optarg; break;
+            case ANCESTORS: ancestorsPath = optarg; break;
+            case ANCESTOR_JOINS: ancestorJoinsPath = optarg; break;
             case THREADS: threads = parseInt("threads", optarg); break;
             case CHUNK: chunk = parseInt("chunk", optarg); break;
             case 'h': cout << MUTATIONS_USAGE; return 0;
@@ -1043,7 +1106,8 @@ int main_mutations(int argc, char **argv) {
         }
 
         Output events(eventsPath), parentEvents(parentEventsPath), spectra(spectraPath), substitutions(substitutionsPath),
-            blocksOut(blocksPath), rearrangementsOut(rearrangementsPath), duplications(duplicationsPath);
+            blocksOut(blocksPath), rearrangementsOut(rearrangementsPath), duplications(duplicationsPath),
+            ancestorsOut(ancestorsPath), ancestorJoins(ancestorJoinsPath);
         if (events)
             events.put("#chrom\tstart\tend\ttype\tgenome\tfromSeq\tfromPos\tfromStrand\ttoSeq\ttoPos\ttoStrand\tinserted\tdeleted\n");
         if (parentEvents) parentEvents.put("#chrom\tstart\tend\ttype\tgenome\tcopies\n");
@@ -1055,6 +1119,8 @@ int main_mutations(int argc, char **argv) {
                                   "fromStrand\ttoSeq\ttoPos\ttoStrand\n");
         if (duplications)
             duplications.put("#chrom\tstart\tend\ttype\tgenome\tparentSeq\tparentStart\tparentEnd\tstrand\tcopies\tpieces\n");
+        if (ancestorsOut) ancestorsOut.put("genome\tchildren\tsequences\tchildJoins\tmissedJoins\tunsupportedJoins\n");
+        if (ancestorJoins) ancestorJoins.put("#chrom\tstart\tend\ttype\tgenome\tfromSeq\tfromPos\tfromStrand\ttoSeq\ttoPos\ttoStrand\n");
         cout << "genome\tparent\tbranchLength\tchildBases\tparentBases\talignedBases\tinsertedBases\tdeletedBases\t"
                 "duplicatedBases\tgainedCopies\tmatches\ttransitions\ttransversions\tnPairs\tinsertions\tinsertionBases\t"
                 "deletions\tdeletionBases\treplacements\treplacementInserted\treplacementDeleted\tforwardJumps\t"
@@ -1192,6 +1258,8 @@ int main_mutations(int argc, char **argv) {
         }
         CursorCache chainCursors;
         unique_ptr<Chainer> chainer;
+        const bool wantJoins = ancestorsOut || ancestorJoins;
+        vector<vector<Join>> joinsOf(branches.size());   /* each branch's distinct joins, sorted */
         uint64_t tandem = 0, inPlace = 0, dispersed = 0;
         auto onDup = [&](const Coarse &d, const char *type) {
             (!strcmp(type, "tandem") ? tandem : !strcmp(type, "inPlace") ? inPlace : dispersed)++;
@@ -1235,7 +1303,11 @@ int main_mutations(int argc, char **argv) {
                 if (!it.last) return;
                 chainer->finish();
                 string rlines;
-                const RearrangementCounts rc = rearrangements(chainer->blocks, child, rearrangementsOut ? &rlines : nullptr);
+                vector<Join> &joins = joinsOf[it.branch];
+                const RearrangementCounts rc =
+                    rearrangements(chainer->blocks, child, rearrangementsOut ? &rlines : nullptr, wantJoins ? &joins : nullptr);
+                sort(joins.begin(), joins.end());
+                joins.erase(unique(joins.begin(), joins.end()), joins.end());
                 if (rearrangementsOut) rearrangementsOut.put(rlines);
                 if (blocksOut)
                     for (const Coarse &b : chainer->blocks) {
@@ -1253,6 +1325,55 @@ int main_mutations(int argc, char **argv) {
                 chainer.reset();
                 tandem = inPlace = dispersed = 0;
             });
+
+        /* Ancestors: the joins every child has (all of whose branches are done) */
+        if (wantJoins) {
+            map<string, size_t> branchOf;
+            for (size_t b = 0; b < branches.size(); b++) branchOf[branches[b]->name()] = b;
+            for (const GenomeEntry &e : aln.manifest().genomes) {
+                vector<size_t> kids;
+                bool all = true;
+                for (const GenomeEntry &k : aln.manifest().genomes) {
+                    if (k.parent != e.name) continue;
+                    auto f = branchOf.find(k.name);
+                    if (f == branchOf.end()) all = false;
+                    else kids.push_back(f->second);
+                }
+                if (!all || kids.size() < 2) continue;
+                const Genome *anc = aln.genome(e.name);
+                vector<Join> shared = joinsOf[kids[0]];
+                for (size_t i = 1; i < kids.size(); i++) {
+                    vector<Join> both;
+                    set_intersection(shared.begin(), shared.end(), joinsOf[kids[i]].begin(), joinsOf[kids[i]].end(),
+                                     back_inserter(both));
+                    shared.swap(both);
+                }
+                auto atEnd = [&](const HalfPoint &h) { return h.pos == (h.right ? 0 : anc->sequenceLength(h.seq)); };
+                uint64_t missed = 0;
+                for (const Join &j : shared) {
+                    const bool m = atEnd(j.a) && atEnd(j.b);
+                    missed += m;
+                    if (!ancestorJoins) continue;
+                    char buf[160];
+                    const string from = anc->sequenceName(j.a.seq), to = anc->sequenceName(j.b.seq);
+                    snprintf(buf, sizeof buf, "\t%lld\t%lld\t%s\t", (long long)j.a.pos, (long long)j.a.pos,
+                             m ? "missedJoin" : "unsupportedJoin");
+                    string s = from + buf + anc->name() + "\t" + from;
+                    snprintf(buf, sizeof buf, "\t%lld\t%c\t", (long long)j.a.pos, j.a.right ? '-' : '+');
+                    s += buf + to;
+                    snprintf(buf, sizeof buf, "\t%lld\t%c\n", (long long)j.b.pos, j.b.right ? '+' : '-');
+                    ancestorJoins.put(s + buf);
+                }
+                if (!ancestorsOut) continue;
+                string names, counts;
+                for (size_t i = 0; i < kids.size(); i++) {
+                    names += (i ? "," : "") + branches[kids[i]]->name();
+                    counts += (i ? "," : "") + fmtCount(joinsOf[kids[i]].size());
+                }
+                ancestorsOut.put(anc->name() + "\t" + names + "\t" + fmtCount(anc->numSequences()) + "\t" + counts + "\t" +
+                                 fmtCount(missed) + "\t" + fmtCount(shared.size() - missed) + "\n");
+            }
+        }
         events.close();
         parentEvents.close();
         spectra.close();
@@ -1260,6 +1381,8 @@ int main_mutations(int argc, char **argv) {
         blocksOut.close();
         rearrangementsOut.close();
         duplications.close();
+        ancestorsOut.close();
+        ancestorJoins.close();
         cout.flush();
         if (!cout) throw runtime_error("write failed");
         return 0;
